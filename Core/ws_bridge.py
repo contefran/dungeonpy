@@ -236,6 +236,7 @@ class WSBridge:
             "clear_selection",
             "move_token",
             "chat_message",
+            "dice_roll",
             "highlight_tile",
             "clear_highlights",
             "aoe_add",
@@ -306,6 +307,10 @@ class WSBridge:
                     elif intent.get("action") == "chat_message":
                         intent = dict(intent)
                         intent["from"] = client["name"]
+                    elif intent.get("action") == "dice_roll":
+                        intent = dict(intent)
+                        intent["from"] = client["name"]
+                        intent["color"] = client.get("color", "red")
             try:
                 self.server.submit(intent)
             except Exception as e:
@@ -348,6 +353,14 @@ class WSBridge:
                 # DM → specific player: send only to that player's WS connection
                 self._loop.create_task(self._send_to_player(json.dumps(event), to_name))
             # player → DM (to=None): DM is an in-process subscriber — no WS send needed
+        elif action == "dice_rolled":
+            # A throw goes to the DM and back to whoever threw it — not to
+            # the other players.  The local DM is an in-process subscriber.
+            message = json.dumps(event)
+            self._loop.create_task(self._broadcast_dm_only(message))
+            roller = event.get("from")
+            if roller and roller != "DM":
+                self._loop.create_task(self._send_to_player(message, roller))
         elif action == "explored_updated":
             # Only the named player needs their own explored-tile delta
             target = event.get("target")

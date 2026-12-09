@@ -35,6 +35,8 @@ INTENTS: dict[str, list[str]] = {
     "load_map": ["path"],
     "set_map_visible": ["visible"],
     "chat_message": ["text"],
+    # counts: {sides: n}.  The server rolls; from/color injected by bridge for players.
+    "dice_roll": ["counts"],
     "highlight_tile": ["pos"],  # color/owner injected by bridge for players
     "clear_highlights": ["owner"],
     "recenter_all": ["pos"],  # DM only — broadcast view recenter to all players

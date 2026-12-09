@@ -3,6 +3,7 @@ import os
 import struct
 from Core.log_utils import log_msg
 from Core.los import compute_los, _clear_line as _los_clear_line
+from Core.dice_mat import DiceMat, draw_toolbar_icon as _draw_dice_icon
 import math
 
 PLAYER_COLORS = {
@@ -268,6 +269,13 @@ class MapManager:
         self._player_secret_door_states: dict = {}  # (row, col) → state
         self._chat_unread: bool = False  # unread message arrived while chat closed
         self._ping_sound = None  # generated once after pygame.init()
+        # Dice mat — in-map panel toggled from the toolbar (DM and players)
+        self._dice_mat = DiceMat(
+            os.path.join(dir_path, "Assets", "Fonts", "NotoSans-Bold.ttf")
+            if dir_path
+            else None,
+            on_roll=self._submit_dice_roll,
+        )
 
     def _make_ping_sound(self):
         """Generate a short 880 Hz ping using the mixer's current format."""
@@ -456,6 +464,7 @@ class MapManager:
                 x = map_w // 2 - text.get_width() // 2
                 y = screen.get_height() - text.get_height() - 10
                 screen.blit(text, (x, y))
+        self._dice_mat.draw(screen, self._dice_bounds(screen))
         self._draw_toolbar(screen)
 
     def scale_textures(self, tile_size):
@@ -1193,6 +1202,14 @@ class MapManager:
                 if self._ping_sound:
                     self._ping_sound.play()
 
+        elif action == "dice_rolled":
+            # Our own throw coming back from the server, or (DM) a player's.
+            self._dice_mat.add_throw(
+                event.get("from", "DM"),
+                _resolve_color(event.get("color")),
+                event.get("results", []),
+            )
+
     def _init_player_view(self, player_name: str):
         """Set mid-zoom and center the view on the player's token (called once on first snapshot).
         For a no-zoom recenter use _recenter_on_player() instead."""
@@ -1318,6 +1335,7 @@ class MapManager:
             rects["add_aoe"] = pygame.Rect(
                 x0, rects["remove_light"].bottom + 16, 44, 44
             )
+        rects["dice"] = pygame.Rect(x0, rects["add_aoe"].bottom + 16, 44, 44)
         return rects
 
     def _handle_toolbar_click(self, mx, my):
@@ -1384,6 +1402,19 @@ class MapManager:
                 self._picking_aoe = False
             elif not self._picking_aoe:
                 self._start_aoe_picker()
+        elif rects["dice"].collidepoint(mx, my):
+            self._dice_mat.toggle()
+
+    def _submit_dice_roll(self, counts: dict):
+        """Ask the server to roll; the result comes back as a dice_rolled event."""
+        self._submit(
+            {"action": "dice_roll", "counts": {str(s): n for s, n in counts.items()}}
+        )
+
+    def _dice_bounds(self, screen) -> "pygame.Rect":
+        """Area the dice mat may occupy: the map view, left of the toolbar."""
+        sw, sh = screen.get_size()
+        return pygame.Rect(0, 0, sw - TOOLBAR_WIDTH, sh)
 
     def _draw_toolbar(self, screen):
         sw, sh = screen.get_size()
@@ -1625,6 +1656,25 @@ class MapManager:
             pygame.draw.line(screen, _ICON, (cx, cy - 11), (cx, cy - 8), 2)
             pygame.draw.line(screen, _ICON, (cx, cy + 8), (cx, cy + 11), 2)
 
+        # --- Dice mat button (everyone) ---
+        is_dice = self._dice_mat.visible
+        pygame.draw.line(
+            screen,
+            (55, 55, 70),
+            (x0 + 8, rects["dice"].top - 8),
+            (sw - 8, rects["dice"].top - 8),
+            1,
+        )
+        bg = _BG_ACTIVE if is_dice else _BG_INACTIVE
+        pygame.draw.rect(screen, bg, rects["dice"], border_radius=4)
+        pygame.draw.rect(screen, _BORDER, rects["dice"], 1, border_radius=4)
+        _draw_dice_icon(
+            screen,
+            rects["dice"].centerx,
+            rects["dice"].centery - 6,
+            _ICON_ACTIVE if is_dice else _ICON,
+        )
+
         # Labels beneath icons
         if self._toolbar_font:
             for key, label, active in [
@@ -1645,6 +1695,18 @@ class MapManager:
             r = rects["clear"]
             screen.blit(
                 clr_surf, (r.x + (r.width - clr_surf.get_width()) // 2, r.bottom - 13)
+            )
+            # Gold label: a throw arrived while the mat was closed (like CHAT)
+            dice_surf = self._toolbar_font.render(
+                "DICE",
+                True,
+                (255, 200, 50)
+                if self._dice_mat.unread
+                else (_ICON_ACTIVE if is_dice else _ICON),
+            )
+            r = rects["dice"]
+            screen.blit(
+                dice_surf, (r.x + (r.width - dice_surf.get_width()) // 2, r.bottom - 13)
             )
             if self._chat_toggle_fn is not None:
                 ic = (
@@ -2231,6 +2293,10 @@ class MapManager:
         clock = pygame.time.Clock()
         while self.running:
             for event in pygame.event.get():
+                # The dice mat sits on top of the map: it gets first refusal.
+                if self._dice_mat.handle_event(event, self._dice_bounds(screen)):
+                    continue
+
                 if event.type == pygame.QUIT:
                     if self._player_name is None or self._confirm_quit():
                         self.running = False
