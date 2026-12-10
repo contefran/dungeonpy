@@ -42,6 +42,10 @@ if getattr(sys, "frozen", False):
 else:
     _DEFAULT_DIR = "./"
 
+# Pre-filled DM address in the player dialogs: the usual case while testing
+# is a DM running on this same machine.
+_DEFAULT_HOST = "127.0.0.1"
+
 _PLAYER_COLORS = [
     "red",
     "orange",
@@ -340,7 +344,7 @@ def _run_launcher() -> argparse.Namespace | None:
         [sg.Text("Your name:", size=(12, 1)), sg.Input("", key="-NAME-", size=(24, 1))],
         [
             sg.Text("DM address:", size=(12, 1)),
-            sg.Input("", key="-HOST-", size=(24, 1)),
+            sg.Input(_DEFAULT_HOST, key="-HOST-", size=(24, 1)),
         ],
         [
             sg.Checkbox(
@@ -585,7 +589,7 @@ def main():
                 ],
                 [
                     sg.Text("DM address:", size=(10, 1)),
-                    sg.Input(args.host or "", key="-HOST-", size=(28, 1)),
+                    sg.Input(args.host or _DEFAULT_HOST, key="-HOST-", size=(28, 1)),
                 ],
                 [
                     sg.Checkbox(

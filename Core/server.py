@@ -18,6 +18,7 @@ import os
 from Core.combatant import Combatant
 from Core.protocol import validate_intent, make_event, make_snapshot, make_error
 from Core.los import compute_los
+from Core.dice import normalize_counts, roll_dice
 
 
 def _load_map_grid(filepath: str) -> list:
@@ -903,6 +904,23 @@ class GameServer:
                     "from": intent.get("from", "DM"),
                     "to": intent.get("to"),
                     "text": text,
+                }
+            ]
+
+        # --- Dice ---
+        if action == "dice_roll":
+            # The server rolls, never the client: a throw is as authoritative
+            # as any other state change, and every viewer gets the same values.
+            results = roll_dice(normalize_counts(intent.get("counts")))
+            if not results:
+                return []
+            return [
+                {
+                    "type": "event",
+                    "action": "dice_rolled",
+                    "from": intent.get("from", "DM"),
+                    "color": intent.get("color", "gold"),
+                    "results": [[sides, values] for sides, values in results],
                 }
             ]
 
