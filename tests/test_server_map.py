@@ -471,6 +471,82 @@ def test_visibility_radius_in_snapshot(server):
 
 
 # ---------------------------------------------------------------------------
+# Per-character sight radius
+# ---------------------------------------------------------------------------
+
+
+def _set_sight(server, name, radius):
+    return server.process_intent(
+        {
+            "action": "update_combatant",
+            "name": name,
+            "fields": {"sight_radius": radius},
+        }
+    )
+
+
+def test_sight_radius_for_follows_default(server):
+    add(server, "Alice", 10, is_pc=True)
+    alice = server.combatants[0]
+    assert server.sight_radius_for(alice) == 10
+    server.process_intent({"action": "set_visibility_radius", "radius": 6})
+    assert server.sight_radius_for(alice) == 6
+
+
+def test_sight_radius_override_ignores_default(server):
+    add(server, "Alice", 10, is_pc=True)
+    events = _set_sight(server, "Alice", 4)
+    alice = server.combatants[0]
+    assert events[0]["action"] == "combatant_updated"
+    assert events[0]["combatant"]["sight_radius"] == 4
+    server.process_intent({"action": "set_visibility_radius", "radius": 20})
+    assert server.sight_radius_for(alice) == 4
+
+
+def test_sight_radius_back_to_default(server):
+    add(server, "Alice", 10, is_pc=True)
+    _set_sight(server, "Alice", 4)
+    _set_sight(server, "Alice", None)
+    assert server.combatants[0].sight_radius is None
+    assert server.sight_radius_for(server.combatants[0]) == 10
+
+
+def test_sight_radius_update_is_clamped(server):
+    add(server, "Alice", 10, is_pc=True)
+    _set_sight(server, "Alice", 100)
+    assert server.combatants[0].sight_radius == 30
+    _set_sight(server, "Alice", 0)
+    assert server.combatants[0].sight_radius == 1
+
+
+def test_explored_tiles_use_own_sight_radius(server, tmp_path):
+    map_file = tmp_path / "map.txt"
+    map_file.write_text(("1" * 21 + "\n") * 3)
+    add(server, "Near", 10, is_pc=True)
+    add(server, "Far", 9, is_pc=True)
+    _set_sight(server, "Near", 2)
+    server.process_intent({"action": "load_map", "path": str(map_file)})
+    server.process_intent({"action": "place_token", "name": "Near", "pos": [0, 1]})
+    server.process_intent({"action": "place_token", "name": "Far", "pos": [0, 1]})
+    near = max(c for c, _ in server.explored_tiles["Near"])
+    far = max(c for c, _ in server.explored_tiles["Far"])
+    assert near == 2
+    assert far == 10
+
+
+def test_save_load_preserves_sight_radius(server, tmp_path):
+    add(server, "Alice", 10, is_pc=True)
+    add(server, "Bob", 9, is_pc=True)
+    _set_sight(server, "Alice", 7)
+    path = str(tmp_path / "save.json")
+    server.save_to_file(path)
+    s2 = GameServer(snapshot_interval=0)
+    s2.load_from_file(path)
+    by_name = {c.name: c.sight_radius for c in s2.combatants}
+    assert by_name == {"Alice": 7, "Bob": None}
+
+
+# ---------------------------------------------------------------------------
 # Recenter
 # ---------------------------------------------------------------------------
 

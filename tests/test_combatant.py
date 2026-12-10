@@ -75,3 +75,24 @@ def test_is_pc_default_false():
     c = Combatant("Goblin", 8)
     assert c.is_pc is False
     assert Combatant.from_dict({"name": "G", "initiative": 8}).is_pc is False
+
+
+# --- sight radius ---
+
+
+def test_sight_radius_defaults_to_none():
+    assert Combatant("Goblin", 8).sight_radius is None
+    assert Combatant.from_dict({"name": "G", "initiative": 8}).sight_radius is None
+
+
+def test_sight_radius_roundtrip():
+    c = Combatant("Elf", 15, sight_radius=18)
+    assert c.to_dict()["sight_radius"] == 18
+    assert Combatant.from_dict(c.to_dict()).sight_radius == 18
+    assert Combatant.from_dict(Combatant("Orc", 9).to_dict()).sight_radius is None
+
+
+def test_sight_radius_clamped():
+    assert Combatant("A", 1, sight_radius=100).sight_radius == 30
+    assert Combatant("B", 1, sight_radius=0).sight_radius == 1
+    assert Combatant("C", 1, sight_radius="junk").sight_radius is None

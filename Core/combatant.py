@@ -8,6 +8,20 @@ a single mutation is visible to both components immediately.
 """
 
 
+SIGHT_RADIUS_MIN = 1
+SIGHT_RADIUS_MAX = 30
+
+
+def normalize_sight_radius(value) -> int | None:
+    """Clamp a sight radius to the allowed range; None (or junk) means "use the default"."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return max(SIGHT_RADIUS_MIN, min(int(value), SIGHT_RADIUS_MAX))
+    except (TypeError, ValueError):
+        return None
+
+
 def _migrate_timers(raw: dict) -> dict:
     """Upgrade old {cond: round_int} format to {cond: [round, initiative]}."""
     return {k: v if isinstance(v, list) else [v, 999] for k, v in raw.items()}
@@ -28,6 +42,8 @@ class Combatant:
         notes: Freeform DM notes shown in the tracker detail pane.
         is_pc: True for player characters — PCs persist across map loads.
         size: Token footprint in tiles on one side (1 = normal, 2 = large, 3 = huge).
+        sight_radius: Own LOS radius in tiles, or None to follow the server's
+            default (``GameServer.visibility_radius``).
     """
 
     def __init__(
@@ -45,6 +61,7 @@ class Combatant:
         size=1,
         color=None,
         portrait_source=None,
+        sight_radius=None,
     ):
         self.name = name
         self.initiative = initiative
@@ -61,6 +78,7 @@ class Combatant:
         )  # footprint side length in tiles (1=normal, 2=large, 3=huge…)
         self.color = color                    # hex string e.g. "#4488FF", None until claimed
         self.portrait_source = portrait_source  # source portrait filename used to build icon
+        self.sight_radius = normalize_sight_radius(sight_radius)  # None → server default
 
     def to_dict(self) -> dict:
         """Serialise to a JSON-compatible dict (used for save files and wire protocol)."""
@@ -78,6 +96,7 @@ class Combatant:
             "size": self.size,
             "color": self.color,
             "portrait_source": self.portrait_source,
+            "sight_radius": self.sight_radius,
         }
 
     @classmethod
@@ -97,6 +116,7 @@ class Combatant:
             size=data.get("size", 1),
             color=data.get("color"),
             portrait_source=data.get("portrait_source"),
+            sight_radius=data.get("sight_radius"),
         )
 
     def is_down(self) -> bool:
