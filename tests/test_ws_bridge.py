@@ -582,3 +582,61 @@ def test_chat_player_to_dm_from_field_injected(bridge):
     chat_events = [e for e in received if e.get("action") == "chat_message"]
     assert len(chat_events) == 1
     assert chat_events[0]["from"] == "Alice"
+
+
+# ---------------------------------------------------------------------------
+# Undo
+# ---------------------------------------------------------------------------
+
+
+def test_player_cannot_undo(bridge):
+    async def _test():
+        async with websockets.connect(ws_url(bridge)) as ws:
+            await player_hello(ws, "Thorin")
+            await ws.send(json.dumps({"action": "undo"}))
+            return json.loads(await ws.recv())
+
+    msg = run(_test())
+    assert msg["type"] == "error"
+    assert "not permitted" in msg["reason"]
+
+
+def test_undo_sends_players_the_snapshot_but_not_what_was_undone(bridge):
+    async def _test():
+        async with (
+            websockets.connect(ws_url(bridge)) as dm,
+            websockets.connect(ws_url(bridge)) as player,
+        ):
+            await dm_hello(dm)
+            await player_hello(player, "Thorin")
+            await dm.send(
+                json.dumps(
+                    {
+                        "action": "add_combatant",
+                        "combatant": {"name": "Goblin", "initiative": 5, "hp": 7},
+                    }
+                )
+            )
+            await dm.send(json.dumps({"action": "undo"}))
+            await dm.send(json.dumps({"action": "advance_turn"}))  # marks the end
+
+            async def until_turn(ws):
+                seen = []
+                while True:
+                    msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                    seen.append(msg)
+                    if msg.get("action") == "turn_advanced":
+                        return seen
+
+            return await until_turn(dm), await until_turn(player)
+
+    dm_msgs, player_msgs = run(_test())
+
+    def undo_snapshots(msgs):
+        return [m for m in msgs if m.get("type") == "snapshot" and "forget_tiles" in m["state"]]
+
+    assert len(undo_snapshots(dm_msgs)) == 1
+    assert len(undo_snapshots(player_msgs)) == 1
+    assert undo_snapshots(player_msgs)[0]["state"]["combatants"] == []
+    assert any(m.get("action") == "history_applied" for m in dm_msgs)
+    assert not any(m.get("action") == "history_applied" for m in player_msgs)

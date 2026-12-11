@@ -145,6 +145,40 @@ def compute_los(
     return visible
 
 
+def extend_with_lights(
+    visible,
+    map_grid,
+    light_sources,
+    door_states=None,
+    iron_door_states=None,
+    secret_door_states=None,
+):
+    """
+    Add to *visible* the tiles lit by every light source that can be seen.
+
+    A light extends sight only if its own tile is visible; then everything it
+    illuminates is visible too. Sources are taken in order and checked against
+    the growing set, so a light seen only by another light's glow counts.
+    The single rule shared by the player's map and the server's explored-tile
+    record. Mutates and returns *visible*.
+    """
+    for light in light_sources:
+        lpos = light.get("pos")
+        if not lpos or (lpos[0], lpos[1]) not in visible:
+            continue  # no position, or behind a wall / out of range
+        visible.update(
+            compute_los(
+                map_grid,
+                lpos,
+                light.get("radius", 4),
+                door_states,
+                iron_door_states,
+                secret_door_states,
+            )
+        )
+    return visible
+
+
 def _clear_line(x0, y0, x1, y1, is_opaque):
     """
     Bresenham line walk from (x0,y0) to (x1,y1).
