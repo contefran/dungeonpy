@@ -11,6 +11,7 @@ CLAUDE.md
 bug.md
 .gitignore
 plan.txt
+next_step.md
 Savegames/auto*
 
 # PyInstaller build output
