@@ -6,7 +6,7 @@ Tile codes: 0=void (opaque), 1=floor (transparent), 2=wall (opaque),
             3=wooden door, 4=iron door, 5=secret door.
 """
 
-from Core.los import compute_los
+from Core.los import WALL_BONUS, compute_los
 
 
 # ---------------------------------------------------------------------------
@@ -89,10 +89,29 @@ def test_wall_tile_itself_is_visible():
 
 
 def test_radius_limits_range():
-    # From (1,1) with radius=1, only tiles at Chebyshev distance ≤ 1 may appear.
+    # From (1,1) with radius=1, see-through tiles must lie within the radius.
+    # Walls are exempt: they stay visible further out (see the test below).
     result = compute_los(ROOM, (1, 1), radius=1)
-    for col, row in result:
-        assert abs(col - 1) <= 1 and abs(row - 1) <= 1
+    floor = {(col, row) for col, row in result if ROOM[row][col] == 1}
+    assert floor == {(1, 1), (2, 1), (1, 2)}
+
+
+def test_walls_visible_up_to_wall_bonus_beyond_radius():
+    # Single-row corridor, viewer at col 0, radius 2, wall at the far end.
+    radius = 2
+    reach = radius + WALL_BONUS
+
+    # Wall exactly at the bonus limit: visible, but the floor leading to it
+    # beyond the radius is not.
+    corridor = [[1] * reach + [2]]
+    result = compute_los(corridor, (0, 0), radius=radius)
+    assert (reach, 0) in result
+    assert all((col, 0) not in result for col in range(radius + 1, reach))
+
+    # One tile further and the wall is out of sight.
+    corridor = [[1] * (reach + 1) + [2]]
+    result = compute_los(corridor, (0, 0), radius=radius)
+    assert (reach + 1, 0) not in result
 
 
 # ---------------------------------------------------------------------------
