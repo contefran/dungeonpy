@@ -55,6 +55,7 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 
 ### Visibility System
 - **Fog of war**: players only see tiles within their token's line of sight
+- **Sight radius**: the DM sets a default sight radius for everyone, and can give any character its own (e.g. darkvision, a blinded scout)
 - **Invisible** condition: the token is hidden from players unless they have the *See Invisible* condition
 - **Hidden** condition: the token is invisible to all players, regardless of conditions
 
@@ -324,6 +325,8 @@ They enter this in the **DM address** field of the Player connection dialog. For
 | Delete a combatant | Select the row → **Delete Selected** |
 | Wound / Heal | Select row → enter value → **Wound** or **Heal** |
 | Apply a condition | Select row → tick the condition checkbox → optionally set a duration in rounds → **Apply Stats** |
+| Set the sight radius for everyone | **Default sight radius** slider (below the map buttons) |
+| Give a character its own sight radius | Select row → untick **Default** next to **Sight radius** → move the slider (applies immediately; tick **Default** to go back) |
 | Advance the turn | **Next Char** — moves the active marker down the initiative order |
 | Go back | **Prev Char** |
 | Save the session | **Export** — writes a JSON file to `Data/` |
@@ -459,7 +462,8 @@ Session files are JSON and live in `Savegames/`:
 {
   "combatants": [
     { "name": "Aeriael", "initiative": 18, "hp": 30, "conditions": [], "pos": [3, 5],
-      "icon": "Aeriael.png", "color": "#228822", "portrait_source": "Elf_09.png", "is_pc": true }
+      "icon": "Aeriael.png", "color": "#228822", "portrait_source": "Elf_09.png", "is_pc": true,
+      "sight_radius": null }
   ],
   "active_index": 0,
   "turn": 1,
@@ -475,6 +479,8 @@ Session files are JSON and live in `Savegames/`:
   "visibility_radius": 10
 }
 ```
+
+`visibility_radius` is the default sight radius in tiles. A combatant's `sight_radius` overrides it for that character; `null` (or absent, as in older saves) means "use the default".
 
 ---
 

@@ -15,7 +15,12 @@ Error    (server → client):  ``{"type": "error",    "seq": int,     "reason": 
 
 import json
 import os
-from Core.combatant import Combatant
+from Core.combatant import (
+    Combatant,
+    SIGHT_RADIUS_MAX,
+    SIGHT_RADIUS_MIN,
+    normalize_sight_radius,
+)
 from Core.protocol import validate_intent, make_event, make_snapshot, make_error
 from Core.los import compute_los
 from Core.dice import normalize_counts, roll_dice
@@ -62,7 +67,8 @@ class GameServer:
         map_grid: 2-D tile grid loaded from the active ``.txt`` map file.
         map_path: Absolute path to the loaded map file.
         map_visible: Whether the map window is currently shown to players.
-        visibility_radius: Player LOS radius in tiles (DM-configurable, default 10).
+        visibility_radius: Default player LOS radius in tiles (DM-configurable,
+            default 10).  A combatant with its own ``sight_radius`` overrides it.
         explored_tiles: ``{player_name: {(col, row), ...}}`` — permanently revealed tiles.
     """
 
@@ -108,7 +114,7 @@ class GameServer:
         self.map_grid: list | None = None  # 2-D tile grid; included in snapshots
         self.map_path: str | None = None  # absolute path to the loaded .txt map file
         self.map_visible: bool = False  # whether the map window is shown to everyone
-        self.visibility_radius: int = 10  # LOS radius in tiles (DM-configurable)
+        self.visibility_radius: int = 10  # default LOS radius in tiles (DM-configurable)
         self.explored_tiles: dict[str, set] = {}  # {player_name: {(col,row), ...}}
         self._subscribers: list = []
         self._seq: int = 0
@@ -346,6 +352,11 @@ class GameServer:
     # LOS / explored tiles helpers
     # ------------------------------------------------------------------
 
+    def sight_radius_for(self, combatant) -> int:
+        """Return the LOS radius for *combatant*: its own, or the default if it has none."""
+        own = getattr(combatant, "sight_radius", None)
+        return self.visibility_radius if own is None else own
+
     def _update_explored(self, name: str, pos) -> list[dict]:
         """
         Compute LOS from *pos*, add newly visible tiles to explored_tiles[name],
@@ -359,7 +370,7 @@ class GameServer:
         los = compute_los(
             self.map_grid,
             los_origin,
-            self.visibility_radius,
+            self.sight_radius_for(c),
             self.door_states,
             self.iron_door_states,
             self.secret_door_states,
@@ -506,6 +517,8 @@ class GameServer:
                     "initiative" in fields and fields["initiative"] != c.initiative
                 )
                 for key, value in fields.items():
+                    if key == "sight_radius":
+                        value = normalize_sight_radius(value)
                     if hasattr(c, key):
                         setattr(c, key, value)
                 if "Dead" in c.conditions:
@@ -886,7 +899,7 @@ class GameServer:
 
         if action == "set_visibility_radius":
             r = int(intent.get("radius", 10))
-            r = max(1, min(r, 30))
+            r = max(SIGHT_RADIUS_MIN, min(r, SIGHT_RADIUS_MAX))
             self.visibility_radius = r
             return [
                 {"type": "event", "action": "visibility_radius_changed", "radius": r}

@@ -187,6 +187,19 @@ def test_incremental_combatant_updated(client_and_mirror):
     assert mirror.combatants[0].hp == 3
 
 
+def test_incremental_combatant_updated_carries_sight_radius(client_and_mirror):
+    client, mirror = client_and_mirror
+    mirror.combatants = [Combatant("Elf", 8, hp=10)]
+    assert mirror.sight_radius_for(mirror.combatants[0]) == 10
+    client._apply_incremental(
+        {
+            "action": "combatant_updated",
+            "combatant": {"name": "Elf", "initiative": 8, "hp": 10, "sight_radius": 18},
+        }
+    )
+    assert mirror.sight_radius_for(mirror.combatants[0]) == 18
+
+
 def test_incremental_combatant_added(client_and_mirror):
     client, mirror = client_and_mirror
     client._apply_incremental(

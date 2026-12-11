@@ -1817,7 +1817,7 @@ class MapManager:
         self._current_los = compute_los(
             self.map_data,
             los_origin,
-            self.server.visibility_radius,
+            self.server.sight_radius_for(token),
             self._player_door_states,  # use last-seen states so fog gates LOS too
             self._player_iron_door_states,
             self._player_secret_door_states,

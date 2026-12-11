@@ -22,6 +22,7 @@ import tkinter as tk
 import PySimpleGUI as sg
 from Core.log_utils import log_msg
 from Core.chat_window import ChatWindow
+from Core.combatant import SIGHT_RADIUS_MAX, SIGHT_RADIUS_MIN
 
 try:
     from PIL import Image, ImageTk
@@ -96,6 +97,8 @@ class Tracker:
         )
         self._selected_index = None
         self._pending_timers = {}  # condition → expiry turn, set during the current edit session
+        # Default-radius changes submitted but not yet echoed back by the server
+        self._default_sight_in_flight = 0
         self._connected_players: dict[
             str, dict
         ] = {}  # name → {"select": bool, "move": bool, "aoe": bool, "color": str}
@@ -184,6 +187,11 @@ class Tracker:
             state = event.get("state", {})
             self._sync_map_ui(state.get("map_path"), state.get("map_visible", False))
             self._rebuild_chat_tabs()
+            # A loaded save brings its own default radius.  Don't move the DM's slider
+            # while its own changes are still in flight — the snapshot may predate them.
+            self._sync_default_sight_ui(
+                default_slider=self._default_sight_in_flight == 0
+            )
             return
 
         action = event.get("action")
@@ -219,6 +227,7 @@ class Tracker:
                     self.window["-SIZE-"].update(c.size)
                     for cond in self.condition_list:
                         self.window[f"-COND_{cond}-"].update(cond in c.conditions)
+                    self._show_char_sight(c.sight_radius)
                     self.window.refresh()
                     break
 
@@ -260,6 +269,10 @@ class Tracker:
                 lock_type = event.get("lock_type", "move")
                 self._connected_players[name][lock_type] = event["locked"]
                 self._refresh_players_table()
+
+        elif action == "visibility_radius_changed":
+            self._default_sight_in_flight = max(0, self._default_sight_in_flight - 1)
+            self._sync_default_sight_ui(default_slider=False)
 
         elif action == "map_loaded":
             self._sync_map_ui(event.get("path"), True)
@@ -329,8 +342,37 @@ class Tracker:
         self.window["-SIZE-"].update("1")
         for cond in self.condition_list:
             self.window[f"-COND_{cond}-"].update(False)
+        self._show_char_sight(None)
         self._pending_timers = {}
         self.window.refresh()
+
+    def _show_char_sight(self, radius):
+        """Show a per-character sight radius in the form; None = follows the default.
+
+        In default mode the slider is greyed out and mirrors the default radius.
+        """
+        self.window["-CHAR_SIGHT-"].update(
+            value=self.server.visibility_radius if radius is None else radius,
+            disabled=radius is None,
+        )
+        self.window["-CHAR_SIGHT_DEFAULT-"].update(radius is None)
+
+    def _form_sight_radius(self, values):
+        """Read the per-character sight radius from the form; None = default."""
+        if values.get("-CHAR_SIGHT_DEFAULT-", True):
+            return None
+        return int(values["-CHAR_SIGHT-"])
+
+    def _sync_default_sight_ui(self, default_slider=True):
+        """Bring the sight sliders in line with the server's default radius.
+
+        The per-character slider only follows while its "Default" box is ticked.
+        Pass ``default_slider=False`` to leave the DM's own slider alone.
+        """
+        if default_slider:
+            self.window["-SIGHT_RADIUS-"].update(value=self.server.visibility_radius)
+        if self.window["-CHAR_SIGHT_DEFAULT-"].get():
+            self._show_char_sight(None)
 
     def _start_notes_edit(self, event):
         """Open an inline Entry widget over the Notes cell on double-click."""
@@ -483,6 +525,27 @@ class Tracker:
             [sg.Text("Conditions:", font=table_font)],
             *condition_rows,
             [
+                sg.Text("Sight radius:", font=table_font),
+                sg.Slider(
+                    range=(SIGHT_RADIUS_MIN, SIGHT_RADIUS_MAX),
+                    default_value=self.server.visibility_radius,
+                    orientation="h",
+                    size=(20, 15),
+                    key="-CHAR_SIGHT-",
+                    enable_events=True,
+                    disabled=True,
+                    font=table_font,
+                ),
+                sg.Text("tiles", font=table_font),
+                sg.Checkbox(
+                    "Default",
+                    key="-CHAR_SIGHT_DEFAULT-",
+                    default=True,
+                    font=table_font,
+                    enable_events=True,
+                ),
+            ],
+            [
                 sg.Button("Add New"),
                 sg.Button("Apply Stats"),
                 sg.Button("Delete Selected"),
@@ -501,9 +564,9 @@ class Tracker:
                 sg.Text("", key="-CHAT_NOTIFY-", font=table_font, text_color="orange"),
             ],
             [
-                sg.Text("Sight radius:", font=table_font),
+                sg.Text("Default sight radius:", font=table_font),
                 sg.Slider(
-                    range=(1, 30),
+                    range=(SIGHT_RADIUS_MIN, SIGHT_RADIUS_MAX),
                     default_value=10,
                     orientation="h",
                     size=(20, 15),
@@ -646,6 +709,7 @@ class Tracker:
                         self.window["-SIZE-"].update(c.size)
                         for cond in self.condition_list:
                             self.window[f"-COND_{cond}-"].update(cond in c.conditions)
+                        self._show_char_sight(c.sight_radius)
                         self._submit({"action": "select", "name": c.name})
                         self.window.refresh()
             except Exception as e:
@@ -726,6 +790,23 @@ class Tracker:
                 }
             )
 
+        elif event in ("-CHAR_SIGHT-", "-CHAR_SIGHT_DEFAULT-"):
+            radius = self._form_sight_radius(values)
+            if event == "-CHAR_SIGHT_DEFAULT-":
+                # Ticking greys the slider out; unticking starts from the shown value
+                self._show_char_sight(radius)
+            # With a combatant selected the change applies at once (like conditions);
+            # otherwise it just stays in the form for "Add New".
+            if self._selected_index is not None:
+                c = self.server.combatants[self._selected_index]
+                self._submit(
+                    {
+                        "action": "update_combatant",
+                        "name": c.name,
+                        "fields": {"sight_radius": radius},
+                    }
+                )
+
         elif event == "Add New":
             if self._selected_index is not None:
                 sg.popup("Cannot add a new combatant while another is selected.")
@@ -768,6 +849,7 @@ class Tracker:
                                 "icon": icon,
                                 "is_pc": values.get("-IS_PC-", False),
                                 "size": size,
+                                "sight_radius": self._form_sight_radius(values),
                             },
                         }
                     )
@@ -943,6 +1025,7 @@ class Tracker:
             )
 
         elif event == "-SIGHT_RADIUS-":
+            self._default_sight_in_flight += 1
             self._submit(
                 {
                     "action": "set_visibility_radius",
@@ -1030,7 +1113,7 @@ class Tracker:
         self._squelch_table_event = 0  # initial populate doesn't fire a TABLE event; reset to avoid eating first click
         # Restore map UI state from server (save may have been loaded before window opened)
         self._sync_map_ui(self.server.map_path, self.server.map_visible)
-        self.window["-SIGHT_RADIUS-"].update(value=self.server.visibility_radius)
+        self._sync_default_sight_ui()
 
         # Open chat window at startup
         self._chat = ChatWindow(submit_fn=self._submit)
