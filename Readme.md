@@ -349,6 +349,7 @@ Conditions with a duration (e.g. Invisible for 2 rounds) expire automatically at
 | Move a token | Drag it to a new tile |
 | Select a token | Click it — syncs selection with the tracker |
 | Toggle a door | Click a door tile |
+| Measure a distance | Toolbar → **Ruler** → drag from one tile to another. Dragging a token also shows how far it has moved. Only you see your measurements |
 | Zoom | Scroll wheel |
 | Pan | Right-click drag |
 | Add a light source | Toolbar → **Add Light** → set radius, color, intensity → click a tile |
@@ -378,6 +379,7 @@ When you launch DungeonPy and select **Player**, a dialog asks for your characte
 | Highlight a tile | Click a floor tile (only when the DM has enabled selection) |
 | Place an AoE | Toolbar → **Add AoE** (only when the DM has enabled AoE placement) |
 | Remove your AoE | Click the **×** handle on your own AoE |
+| Measure a distance | Toolbar → **Ruler** → drag from one tile to another. Dragging your token also shows how far it has moved. Only you see your measurements |
 | Toggle chat | Toolbar button in the map window |
 | Quit | **Quit** button in the chat window, or close the map |
 
