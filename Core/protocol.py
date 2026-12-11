@@ -22,6 +22,8 @@ INTENTS: dict[str, list[str]] = {
     "apply_heal": ["name", "amount"],
     "advance_turn": [],
     "retreat_turn": [],
+    "undo": [],  # DM only — go back one step in the server's history
+    "redo": [],  # DM only — re-apply the step last undone
     "select": ["name"],
     "clear_selection": [],
     "place_token": ["name", "pos"],

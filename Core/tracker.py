@@ -219,17 +219,16 @@ class Tracker:
                         self._selected_index = i
                         self._squelch_table_event = 1
                         self.window["-TABLE-"].update(select_rows=[i + 1])
-                    self.window["-NAME-"].update(c.name)
-                    self.window["-INITIATIVE-"].update(c.initiative)
-                    self.window["-HP-"].update("" if c.hp is None else c.hp)
-                    self.window["-MAX_HP-"].update("" if c.max_hp is None else c.max_hp)
-                    self.window["-IS_PC-"].update(c.is_pc)
-                    self.window["-SIZE-"].update(c.size)
-                    for cond in self.condition_list:
-                        self.window[f"-COND_{cond}-"].update(cond in c.conditions)
-                    self._show_char_sight(c.sight_radius)
+                    self._show_combatant(c)
                     self.window.refresh()
                     break
+
+        elif action == "history_applied":
+            # An undo or redo may have changed the selected combatant under the
+            # form: show its restored values, not the ones typed before.
+            if event.get("label") is not None and self._selected_index is not None:
+                if self._selected_index < len(self.server.combatants):
+                    self._show_combatant(self.server.combatants[self._selected_index])
 
         elif action == "selection_cleared" and "selector" not in event:
             if self._selected_index is not None:
@@ -332,6 +331,18 @@ class Tracker:
         if self._chat and self._chat.is_open():
             if self._pc_names() != self._chat._pc_names:
                 self._chat.rebuild(self._pc_names())
+
+    def _show_combatant(self, c):
+        """Fill the edit form with combatant *c*'s current values."""
+        self.window["-NAME-"].update(c.name)
+        self.window["-INITIATIVE-"].update(c.initiative)
+        self.window["-HP-"].update("" if c.hp is None else c.hp)
+        self.window["-MAX_HP-"].update("" if c.max_hp is None else c.max_hp)
+        self.window["-IS_PC-"].update(c.is_pc)
+        self.window["-SIZE-"].update(c.size)
+        for cond in self.condition_list:
+            self.window[f"-COND_{cond}-"].update(cond in c.conditions)
+        self._show_char_sight(c.sight_radius)
 
     def _clear_form(self):
         self.window["-NAME-"].update("")
@@ -492,6 +503,17 @@ class Tracker:
                 sg.Input(str(self.server.turn), key="-TURN-", size=(5, 1)),
                 sg.Button("⏮ Prev Char"),
                 sg.Button("⏭ Next Char"),
+                sg.Text("   "),
+                sg.Button(
+                    "↶ Undo",
+                    key="Undo",
+                    tooltip="Undo the last change (Ctrl+Z on the map)",
+                ),
+                sg.Button(
+                    "↷ Redo",
+                    key="Redo",
+                    tooltip="Redo the change last undone (Ctrl+Y on the map)",
+                ),
             ],
             [sg.HorizontalSeparator()],
             [
@@ -1043,6 +1065,9 @@ class Tracker:
                 self._chat.mark_current_tab_read()
                 if not self._chat._unread:
                     self.window["-CHAT_NOTIFY-"].update("")
+
+        elif event in ("Undo", "Redo"):
+            self._submit({"action": event.lower()})
 
         elif event == "💾 Export":
             default_name = (

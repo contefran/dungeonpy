@@ -13,8 +13,10 @@ Snapshot (server → client):  ``{"type": "snapshot", "seq": int,     "state": {
 Error    (server → client):  ``{"type": "error",    "seq": int,     "reason": str}``
 """
 
+import copy
 import json
 import os
+import time
 from Core.combatant import (
     Combatant,
     SIGHT_RADIUS_MAX,
@@ -22,8 +24,94 @@ from Core.combatant import (
     normalize_sight_radius,
 )
 from Core.protocol import validate_intent, make_event, make_snapshot, make_error
-from Core.los import compute_los
+from Core.los import compute_los, extend_with_lights
 from Core.dice import normalize_counts, roll_dice
+
+
+UNDO_LIMIT = 50  # steps kept in the undo history
+
+# Intents that become one undo step each.  Anything else is outside the
+# history: it is neither undone nor disturbed by an undo.
+UNDOABLE_ACTIONS = frozenset(
+    {
+        "apply_damage",
+        "apply_heal",
+        "add_combatant",
+        "update_combatant",
+        "delete_combatant",
+        "move_up",
+        "move_down",
+        "advance_turn",
+        "retreat_turn",
+        "place_token",
+        "move_token",
+        "toggle_door",
+        "add_map_object",
+        "remove_map_object",
+        "add_light_source",
+        "remove_light_source",
+        "aoe_add",
+        "aoe_remove",
+    }
+)
+
+# Intents that can change what a placed character sees without moving it; the
+# explored tiles of every tracked character are brought up to date after them.
+_SIGHT_ACTIONS = frozenset(
+    {
+        "toggle_door",
+        "add_light_source",
+        "remove_light_source",
+        "add_combatant",
+        "update_combatant",
+        "set_visibility_radius",
+    }
+)
+
+# Two intents sent as one gesture arrive within this many seconds and are
+# merged into a single undo step (see GameServer._record_step).
+_MERGE_WINDOW = 1.0
+
+
+def _describe_intent(intent: dict) -> str:
+    """Short human-readable name of an undoable intent, e.g. ``"move Gale"``."""
+    action = intent.get("action")
+    name = intent.get("name")
+    if action == "apply_damage":
+        return f"{intent.get('amount', 0)} damage to {name}"
+    if action == "apply_heal":
+        return f"heal {name} by {intent.get('amount', 0)}"
+    if action == "add_combatant":
+        return f"add {intent.get('combatant', {}).get('name')}"
+    if action == "toggle_door":
+        return "trap" if intent.get("tile_type") == 6 else "door"
+    return {
+        "update_combatant": f"edit {name}",
+        "delete_combatant": f"delete {name}",
+        "move_up": f"reorder {name}",
+        "move_down": f"reorder {name}",
+        "advance_turn": "next turn",
+        "retreat_turn": "previous turn",
+        "place_token": f"place {name}",
+        "move_token": f"move {name}",
+        "add_map_object": "add object",
+        "remove_map_object": "remove object",
+        "add_light_source": "add light",
+        "remove_light_source": "remove light",
+        "aoe_add": "add AoE",
+        "aoe_remove": "remove AoE",
+    }.get(action, str(action))
+
+
+def _explored_in(events: list) -> dict:
+    """Collect ``{name: {(col, row), ...}}`` from the explored_updated events in *events*."""
+    found: dict[str, set] = {}
+    for event in events:
+        if event.get("action") == "explored_updated":
+            found.setdefault(event["target"], set()).update(
+                tuple(t) for t in event["new_tiles"]
+            )
+    return found
 
 
 def _load_map_grid(filepath: str) -> list:
@@ -72,8 +160,17 @@ class GameServer:
         explored_tiles: ``{player_name: {(col, row), ...}}`` — permanently revealed tiles.
     """
 
-    def __init__(self, snapshot_interval: int = 50, combatants_dir: str = ""):
+    def __init__(
+        self,
+        snapshot_interval: int = 50,
+        combatants_dir: str = "",
+        clock=time.monotonic,
+    ):
         self._combatants_dir = combatants_dir  # used to check icon filename uniqueness
+        self._clock = clock  # seconds; only used to merge gestures into one undo step
+        # Undo history: each step holds the state to go back (or forward) to.
+        self._undo_stack: list[dict] = []
+        self._redo_stack: list[dict] = []
         self.combatants: list[Combatant] = []
         self.active_index: int = 0
         self.turn: int = 1
@@ -367,14 +464,9 @@ class GameServer:
         c = self._get(name)
         size = c.size if c else 1
         los_origin = [pos[0] + size // 2, pos[1] + size // 2] if size > 1 else pos
-        los = compute_los(
-            self.map_grid,
-            los_origin,
-            self.sight_radius_for(c),
-            self.door_states,
-            self.iron_door_states,
-            self.secret_door_states,
-        )
+        doors = (self.door_states, self.iron_door_states, self.secret_door_states)
+        los = compute_los(self.map_grid, los_origin, self.sight_radius_for(c), *doors)
+        extend_with_lights(los, self.map_grid, self.light_sources, *doors)
         already = self.explored_tiles.get(name, set())
         new_tiles = los - already
         if not new_tiles:
@@ -389,6 +481,169 @@ class GameServer:
             }
         ]
 
+    def _refresh_explored(self) -> list[dict]:
+        """
+        Bring the explored tiles of every tracked character up to date with
+        what it can see right now.  Tracked: PCs and connected players that
+        have a token on the map.  Returns the explored_updated events.
+        """
+        events = []
+        for c in self.combatants:
+            if c.pos and (c.is_pc or c.name in self.player_move_locks):
+                events += self._update_explored(c.name, c.pos)
+        return events
+
+    # ------------------------------------------------------------------
+    # Undo history
+    # ------------------------------------------------------------------
+
+    def _history_state(self) -> dict:
+        """Copy of everything an undo step restores.  Explored tiles are not
+        in it: each step records the tiles it revealed instead."""
+        return copy.deepcopy(
+            {
+                "combatants": [c.to_dict() for c in self.combatants],
+                "active_index": self.active_index,
+                "turn": self.turn,
+                "door_states": self.door_states,
+                "iron_door_states": self.iron_door_states,
+                "secret_door_states": self.secret_door_states,
+                "trap_states": self.trap_states,
+                "map_objects": self.map_objects,
+                "light_sources": self.light_sources,
+                "aoe_areas": self.aoe_areas,
+                "aoe_id_seq": self._aoe_id_seq,
+            }
+        )
+
+    def _restore_history_state(self, state: dict):
+        state = copy.deepcopy(state)
+        self.combatants = [Combatant.from_dict(d) for d in state["combatants"]]
+        self.active_index = state["active_index"]
+        self.turn = state["turn"]
+        self.door_states = state["door_states"]
+        self.iron_door_states = state["iron_door_states"]
+        self.secret_door_states = state["secret_door_states"]
+        self.trap_states = state["trap_states"]
+        self.map_objects = state["map_objects"]
+        self.light_sources = state["light_sources"]
+        self.aoe_areas = state["aoe_areas"]
+        self._aoe_id_seq = state["aoe_id_seq"]
+
+    def _clear_history(self):
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+
+    def _record_step(self, intent: dict, before: dict, events: list):
+        """Push an undo step for an intent that has just been applied.
+
+        *before* is the state captured before it.  Nothing is recorded if the
+        intent changed nothing.  Two intents that are one gesture on screen
+        are merged into the previous step: an AoE being moved, rotated or
+        hidden (sent as a remove followed by an add) and a sight-radius slider
+        being dragged (a stream of updates to the same combatant).
+        """
+        explored = _explored_in(events)
+        if not explored and self._history_state() == before:
+            return
+        action = intent.get("action")
+        key = None
+        if action == "update_combatant" and set(intent.get("fields", {})) == {
+            "sight_radius"
+        }:
+            key = ("sight_radius", intent.get("name"))
+        now = self._clock()
+        self._redo_stack.clear()
+
+        top = self._undo_stack[-1] if self._undo_stack else None
+        if top is not None and now - top["time"] <= _MERGE_WINDOW:
+            aoe_changed = action == "aoe_add" and top["action"] == "aoe_remove"
+            if aoe_changed or (key is not None and key == top["key"]):
+                if aoe_changed:
+                    top["action"] = "aoe_change"
+                    top["label"] = "change AoE"
+                for name, tiles in explored.items():
+                    top["explored"].setdefault(name, set()).update(tiles)
+                top["time"] = now
+                return
+
+        self._undo_stack.append(
+            {
+                "action": action,
+                "label": _describe_intent(intent),
+                "state": before,
+                "explored": explored,
+                "key": key,
+                "time": now,
+            }
+        )
+        del self._undo_stack[:-UNDO_LIMIT]
+
+    def _patch_history_identity(self, name, color, icon, portrait_source):
+        """A player's claimed identity is outside the history: write it into
+        every stored state so that no undo or redo takes it away."""
+        for step in self._undo_stack + self._redo_stack:
+            for d in step["state"]["combatants"]:
+                if d.get("name") == name:
+                    d["color"] = color
+                    d["icon"] = icon
+                    d["portrait_source"] = portrait_source
+
+    def _history_event(self, kind: str, label) -> dict:
+        return {
+            "type": "event",
+            "action": "history_applied",
+            "kind": kind,  # "undo" | "redo"
+            "label": label,  # None → there was nothing to undo / redo
+            "can_undo": bool(self._undo_stack),
+            "can_redo": bool(self._redo_stack),
+        }
+
+    def _undo(self) -> list[dict]:
+        if not self._undo_stack:
+            return [self._history_event("undo", None)]
+        step = self._undo_stack.pop()
+        current = self._history_state()
+        self._restore_history_state(step["state"])
+        # Fog: take back the tiles this step revealed, except those that are
+        # in sight from the restored state anyway.
+        for name, tiles in step["explored"].items():
+            if name in self.explored_tiles:
+                self.explored_tiles[name] -= tiles
+        self._refresh_explored()
+        forget = {}
+        for name, tiles in step["explored"].items():
+            gone = tiles - self.explored_tiles.get(name, set())
+            if gone:
+                forget[name] = [list(t) for t in sorted(gone)]
+        self._redo_stack.append({**step, "state": current})
+        if self._undo_stack:
+            self._undo_stack[-1]["time"] = float("-inf")  # closed: never merged into
+        snapshot = self.get_snapshot()
+        snapshot["state"]["forget_tiles"] = forget
+        return [snapshot, self._history_event("undo", step["label"])]
+
+    def _redo(self) -> list[dict]:
+        if not self._redo_stack:
+            return [self._history_event("redo", None)]
+        step = self._redo_stack.pop()
+        current = self._history_state()
+        self._restore_history_state(step["state"])
+        explored_events = self._refresh_explored()
+        self._undo_stack.append(
+            {
+                **step,
+                "state": current,
+                "explored": _explored_in(explored_events),
+                "time": float("-inf"),  # closed: never merged into
+            }
+        )
+        return [
+            self.get_snapshot(),
+            *explored_events,
+            self._history_event("redo", step["label"]),
+        ]
+
     # ------------------------------------------------------------------
     # Intent processing — the single entry point for all state changes
     # ------------------------------------------------------------------
@@ -400,12 +655,45 @@ class GameServer:
         should normally use ``submit()`` rather than calling this directly, as
         ``submit()`` handles sequence-stamping and subscriber notification.
 
+        Around the intent itself (``_apply_intent``) it keeps the explored
+        tiles and the undo history up to date.
+
         Args:
             intent: A validated intent dict with at minimum an ``"action"`` key.
 
         Returns:
             A list of raw event/snapshot dicts (no ``seq`` stamps yet).
         """
+        action = intent.get("action")
+        if action == "undo":
+            return self._undo()
+        if action == "redo":
+            return self._redo()
+
+        undoable = action in UNDOABLE_ACTIONS
+        before = self._history_state() if undoable else None
+        events = self._apply_intent(intent)
+        if action in _SIGHT_ACTIONS:
+            events = events + self._refresh_explored()
+
+        if undoable:
+            self._record_step(intent, before, events)
+        elif action in ("load", "load_map") and events:
+            self._clear_history()  # a different session: nothing to go back to
+        elif action == "claim_identity":
+            for event in events:
+                if event.get("action") == "identity_claimed":
+                    self._patch_history_identity(
+                        event["name"],
+                        event["color"],
+                        event["icon"],
+                        event["portrait_source"],
+                    )
+        return events
+
+    def _apply_intent(self, intent: dict) -> list[dict]:
+        """Mutate the state for one intent and return its raw events.
+        Called only by ``process_intent()``."""
         action = intent.get("action")
 
         # --- Selection ---

@@ -42,6 +42,7 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 - Initiative-ordered combatant table with HP, turn tracking, and round counter
 - Standard D&D conditions displayed as icons (Blinded, Charmed, Frightened, Invisible, Hidden, etc.)
 - Add, remove, and edit combatants mid-session
+- Undo and redo for the DM, covering the tracker and the map
 - Load and save sessions as JSON files
 - Chat system: the DM has one tab the player, per-tab read notifications
 
@@ -329,6 +330,8 @@ They enter this in the **DM address** field of the Player connection dialog. For
 | Give a character its own sight radius | Select row → untick **Default** next to **Sight radius** → move the slider (applies immediately; tick **Default** to go back) |
 | Advance the turn | **Next Char** — moves the active marker down the initiative order |
 | Go back | **Prev Char** |
+| Undo a mistake | **Undo** (or Ctrl+Z in the map window) — takes back the last change, yours or a player's: damage, edits, turns, token moves, doors, objects, lights, AoEs. Players' fog goes back with it. Up to 50 steps |
+| Redo | **Redo** (or Ctrl+Y in the map window) — re-applies what was just undone |
 | Save the session | **Export** — writes a JSON file to `Data/` |
 | Load a session | **Load** — restores combatants, turn, and map state |
 | Open chat | **Open Chat** — one tab per connected player; unread messages are flagged |
@@ -349,6 +352,7 @@ Conditions with a duration (e.g. Invisible for 2 rounds) expire automatically at
 | Move a token | Drag it to a new tile |
 | Select a token | Click it — syncs selection with the tracker |
 | Toggle a door | Click a door tile |
+| Measure a distance | Toolbar → **Ruler** → drag from one tile to another. Dragging a token also shows how far it has moved. Only you see your measurements |
 | Zoom | Scroll wheel |
 | Pan | Right-click drag |
 | Add a light source | Toolbar → **Add Light** → set radius, color, intensity → click a tile |
@@ -378,6 +382,7 @@ When you launch DungeonPy and select **Player**, a dialog asks for your characte
 | Highlight a tile | Click a floor tile (only when the DM has enabled selection) |
 | Place an AoE | Toolbar → **Add AoE** (only when the DM has enabled AoE placement) |
 | Remove your AoE | Click the **×** handle on your own AoE |
+| Measure a distance | Toolbar → **Ruler** → drag from one tile to another. Dragging your token also shows how far it has moved. Only you see your measurements |
 | Toggle chat | Toolbar button in the map window |
 | Quit | **Quit** button in the chat window, or close the map |
 

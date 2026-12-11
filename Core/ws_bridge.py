@@ -336,6 +336,9 @@ class WSBridge:
             portrait = event.get("portrait_source", "")
             print(f"[DungeonPy] Player '{name}' claimed identity — chosen color: {color}, portrait: {portrait}")
             self._loop.create_task(self._broadcast(json.dumps(event)))
+        elif action == "history_applied":
+            # What was undone is the DM's business; players just get the snapshot.
+            self._loop.create_task(self._broadcast_dm_only(json.dumps(event)))
         elif action in ("player_connected", "player_disconnected"):
             if action == "player_connected":
                 # Sync the live client record with the server's resolved color (reconnect case)

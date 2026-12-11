@@ -2,9 +2,11 @@ import pygame
 import os
 import struct
 from Core.log_utils import log_msg
-from Core.los import compute_los, _clear_line as _los_clear_line
+from Core.los import compute_los, extend_with_lights, _clear_line as _los_clear_line
 from Core.dice_mat import DiceMat, draw_toolbar_icon as _draw_dice_icon
+from Core.ruler import draw_measurement, grid_distance_feet
 import math
+import time
 
 PLAYER_COLORS = {
     "red": (215, 40, 40),
@@ -254,7 +256,10 @@ class MapManager:
         self.initial_token_pos = None
         self.ui_font = None
         self._minimap_surface = None
-        self.active_tool: str = "select"  # "select" | "highlight" | "recenter_pick"
+        self.active_tool: str = "select"  # "select" | "highlight" | "ruler" | ...
+        # Tile (col, row) where a ruler drag started; None when not measuring.
+        # Measurements are local: they never go through the server.
+        self._ruler_start: tuple | None = None
         self._player_name: str | None = None  # set by Game in player mode; None = DM
         self._chat_toggle_fn = None  # set by Game in player mode; None = DM
         self._chat_visible: bool = True  # tracks chat window state for toolbar icon
@@ -267,6 +272,11 @@ class MapManager:
         self._player_door_states: dict = {}  # (row, col) → state
         self._player_iron_door_states: dict = {}  # (row, col) → state
         self._player_secret_door_states: dict = {}  # (row, col) → state
+        # Tile sets to drop from the fog memory after an undo.  Filled by the
+        # event thread, emptied by the render thread in _update_los().
+        self._pending_forget: list = []
+        # Transient status line: (text, time.monotonic() when it expires)
+        self._flash: tuple | None = None
         self._chat_unread: bool = False  # unread message arrived while chat closed
         self._ping_sound = None  # generated once after pygame.init()
         # Dice mat — in-map panel toggled from the toolbar (DM and players)
@@ -445,10 +455,15 @@ class MapManager:
             screen, self.selected_token, self.server.get_active(), (mx, my)
         )
         self.draw_aoe_widgets(screen)
+        self._draw_measure(screen, (mx, my))
         self.draw_minimap(screen)
         if self.ui_font:
             status = None
-            if self._picking_aoe:
+            if self._flash and time.monotonic() < self._flash[1]:
+                status = self._flash[0]
+            elif self.active_tool == "ruler":
+                status = "Drag to measure"
+            elif self._picking_aoe:
                 status = "Picking AoE… (dialog open)"
             elif self.active_tool == "aoe_place":
                 status = "Click to place AoE"
@@ -1125,6 +1140,14 @@ class MapManager:
             # Advancing turn naturally deselects the map token
             self.selected_token = None
 
+        elif action == "history_applied":
+            kind, label = event.get("kind"), event.get("label")
+            if label is None:
+                text = f"Nothing to {kind}"
+            else:
+                text = f"{'Undid' if kind == 'undo' else 'Redid'}: {label}"
+            self._flash = (text, time.monotonic() + 2.5)
+
         elif action == "combatant_added":
             c_dict = event.get("combatant", {})
             name = c_dict.get("name")
@@ -1285,6 +1308,10 @@ class MapManager:
         if self._player_name:
             player_explored = self.server.explored_tiles.get(self._player_name, set())
             self._explored_tiles |= set(player_explored)
+            # An undo took back what one step revealed (see _apply_forgotten_tiles)
+            forgotten = state.get("forget_tiles", {}).get(self._player_name)
+            if forgotten:
+                self._pending_forget.append({tuple(t) for t in forgotten})
 
     # ------------------------------------------------------------------
     # Toolbar helpers
@@ -1308,10 +1335,11 @@ class MapManager:
         rects = {
             "select": pygame.Rect(x0, 12, 44, 44),
             "highlight": pygame.Rect(x0, 64, 44, 44),
-            "clear": pygame.Rect(x0, 116, 44, 44),
+            "ruler": pygame.Rect(x0, 116, 44, 44),
+            "clear": pygame.Rect(x0, 168, 44, 44),
         }
         if self._chat_toggle_fn is not None:
-            rects["chat"] = pygame.Rect(x0, 176, 44, 44)
+            rects["chat"] = pygame.Rect(x0, rects["clear"].bottom + 16, 44, 44)
         if self._player_name is not None:
             chat_bottom = (
                 rects["chat"].bottom if "chat" in rects else rects["clear"].bottom
@@ -1346,6 +1374,8 @@ class MapManager:
         elif rects["highlight"].collidepoint(mx, my):
             if self._can_highlight():
                 self.active_tool = "highlight"
+        elif rects["ruler"].collidepoint(mx, my):
+            self.active_tool = "select" if self.active_tool == "ruler" else "ruler"
         elif rects["clear"].collidepoint(mx, my):
             if self._player_name:
                 self._submit(
@@ -1428,6 +1458,7 @@ class MapManager:
         can_hl = self._can_highlight()
         is_sel = self.active_tool == "select"
         is_hl = self.active_tool == "highlight"
+        is_ruler = self.active_tool == "ruler"
 
         _BG_ACTIVE = (55, 85, 55)
         _BG_INACTIVE = (45, 45, 60)
@@ -1471,8 +1502,22 @@ class MapManager:
             star_pts.append((cx + r * math.cos(angle), cy + r * math.sin(angle)))
         pygame.draw.polygon(screen, ic, star_pts)
 
+        # --- Ruler button ---
+        bg = _BG_ACTIVE if is_ruler else _BG_INACTIVE
+        pygame.draw.rect(screen, bg, rects["ruler"], border_radius=4)
+        pygame.draw.rect(screen, _BORDER, rects["ruler"], 1, border_radius=4)
+        cx, cy = rects["ruler"].centerx, rects["ruler"].centery - 6
+        ic = _ICON_ACTIVE if is_ruler else _ICON
+        # Ruler: a flat bar with tick marks along its top edge
+        pygame.draw.rect(screen, ic, (cx - 11, cy - 5, 22, 10), 1)
+        for i, tx in enumerate(range(cx - 7, cx + 8, 4)):
+            pygame.draw.line(
+                screen, ic, (tx, cy - 5), (tx, cy - 1 if i % 2 else cy + 1), 1
+            )
+
         # --- Separator ---
-        pygame.draw.line(screen, (55, 55, 70), (x0 + 8, 110), (sw - 8, 110), 1)
+        sep_y = rects["clear"].top - 6
+        pygame.draw.line(screen, (55, 55, 70), (x0 + 8, sep_y), (sw - 8, sep_y), 1)
 
         # --- Clear button ---
         pygame.draw.rect(screen, _BG_CLEAR, rects["clear"], border_radius=4)
@@ -1483,7 +1528,8 @@ class MapManager:
 
         # --- Chat button (player mode only) ---
         if self._chat_toggle_fn is not None:
-            pygame.draw.line(screen, (55, 55, 70), (x0 + 8, 162), (sw - 8, 162), 1)
+            sep_y = rects["clear"].bottom + 2
+            pygame.draw.line(screen, (55, 55, 70), (x0 + 8, sep_y), (sw - 8, sep_y), 1)
             is_chat = self._chat_visible
             bg = _BG_ACTIVE if is_chat else _BG_INACTIVE
             pygame.draw.rect(screen, bg, rects["chat"], border_radius=4)
@@ -1680,6 +1726,7 @@ class MapManager:
             for key, label, active in [
                 ("select", "SEL", is_sel),
                 ("highlight", "HL", is_hl),
+                ("ruler", "RULER", is_ruler),
             ]:
                 r = rects[key]
                 ic = (
@@ -1795,8 +1842,50 @@ class MapManager:
     # Fog of war
     # ------------------------------------------------------------------
 
+    def _apply_forgotten_tiles(self):
+        """Drop from the fog memory the tiles an undo took back, along with
+        what was remembered about doors on them.
+
+        Runs on the render thread, at the start of a frame: the snapshot that
+        carried the tiles has been applied by then, so the sight computed next
+        comes from the restored state and nothing stale is added back.
+        """
+        while self._pending_forget:
+            tiles = self._pending_forget.pop(0)
+            self._explored_tiles -= tiles
+            for memory in (
+                self._player_door_states,
+                self._player_iron_door_states,
+                self._player_secret_door_states,
+            ):
+                for c, r in tiles:
+                    memory.pop((r, c), None)
+
+    def _learn_door_states(self, tiles) -> bool:
+        """Remember the true state of every door on *tiles* (the tiles in
+        sight).  A door the server holds no state for is closed, so its entry
+        is dropped.  Returns True if anything the player remembered changed."""
+        changed = False
+        memories = (
+            (self._player_door_states, self.server.door_states),
+            (self._player_iron_door_states, self.server.iron_door_states),
+            (self._player_secret_door_states, self.server.secret_door_states),
+        )
+        for c, r in tiles:
+            k = (r, c)
+            for memory, actual in memories:
+                if k in actual:
+                    if memory.get(k) != actual[k]:
+                        memory[k] = actual[k]
+                        changed = True
+                elif k in memory:
+                    del memory[k]
+                    changed = True
+        return changed
+
     def _update_los(self):
         """Recompute the current LOS set from the player's token position."""
+        self._apply_forgotten_tiles()
         if not self.map_data or not self._player_name:
             self._current_los = set()
             return
@@ -1814,41 +1903,32 @@ class MapManager:
         # LOS origin = centre tile of the footprint
         s = token.size
         los_origin = [token.pos[0] + s // 2, token.pos[1] + s // 2]
-        self._current_los = compute_los(
-            self.map_data,
-            los_origin,
-            self.server.sight_radius_for(token),
-            self._player_door_states,  # use last-seen states so fog gates LOS too
-            self._player_iron_door_states,
-            self._player_secret_door_states,
-        )
-        # For each newly visible tile, learn its current door/secret-door state
-        for c, r in self._current_los:
-            k = (r, c)
-            if k in self.server.door_states:
-                self._player_door_states[k] = self.server.door_states[k]
-            if k in self.server.iron_door_states:
-                self._player_iron_door_states[k] = self.server.iron_door_states[k]
-            if k in self.server.secret_door_states:
-                self._player_secret_door_states[k] = self.server.secret_door_states[k]
+        # Sight is gated by the door states this player last saw.  Seeing a
+        # door updates that memory, which can change what is in sight (a door
+        # remembered open that is now shut), so repeat until nothing changes:
+        # a stale memory must never leak tiles into the explored set.
+        for _ in range(8):
+            los = compute_los(
+                self.map_data,
+                los_origin,
+                self.server.sight_radius_for(token),
+                self._player_door_states,
+                self._player_iron_door_states,
+                self._player_secret_door_states,
+            )
+            if not self._learn_door_states(los):
+                break
+        self._current_los = los
         # Layer 2: a light source extends visibility only if the player can see the light source
         # tile itself. If the source is visible, add all tiles it illuminates.
-        for ls in self.server.light_sources:
-            lpos = ls.get("pos")
-            lrad = ls.get("radius", 4)
-            if not lpos:
-                continue
-            if (lpos[0], lpos[1]) not in self._current_los:
-                continue  # light source is behind a wall / out of range
-            lit = compute_los(
-                self.map_data,
-                lpos,
-                lrad,
-                self.server.door_states,
-                self.server.iron_door_states,
-                self.server.secret_door_states,
-            )
-            self._current_los.update(lit)
+        extend_with_lights(
+            self._current_los,
+            self.map_data,
+            self.server.light_sources,
+            self.server.door_states,
+            self.server.iron_door_states,
+            self.server.secret_door_states,
+        )
 
         # Accumulate into local explored set (server is authoritative but this keeps
         # rendering smooth without waiting for the server round-trip)
@@ -2129,6 +2209,61 @@ class MapManager:
                 screen.blit(glow_surface, (cx - base_r, cy - base_r))
 
     # ------------------------------------------------------------------
+    # Distance measuring (local only — never sent to the server)
+    # ------------------------------------------------------------------
+
+    def _own_color(self) -> tuple:
+        """RGB of whoever sits at this map: DM gold, or the player's claimed colour."""
+        if self._player_name is None:
+            return DM_COLOR
+        me = next(
+            (c for c in self.server.combatants if c.name == self._player_name), None
+        )
+        return _resolve_color(me.color if me else None, default=(255, 255, 255))
+
+    def _tile_rect(self, col, row, size=1) -> pygame.Rect:
+        """Screen rect of the size×size footprint whose top-left tile is (col, row)."""
+        x, y = self.get_pixel_coords((col, row))
+        return pygame.Rect(x, y, size * self.tile_size, size * self.tile_size)
+
+    def _draw_measure(self, screen, mouse_pos):
+        """Draw the distance readout for a ruler drag, or for a token being dragged
+        (measured from the tile it started on to the tile it would drop on)."""
+        if self._ruler_start is not None and not pygame.mouse.get_pressed()[0]:
+            # The release never reached the map (dice mat on top, focus lost).
+            self._ruler_start = None
+        if self._ruler_start is not None and self.map_data:
+            start = self._ruler_start
+            mx, my = mouse_pos
+            end = (
+                min(
+                    max((mx - self.offset_x) // self.tile_size, 0),
+                    len(self.map_data[0]) - 1,
+                ),
+                min(
+                    max((my - self.offset_y) // self.tile_size, 0),
+                    len(self.map_data) - 1,
+                ),
+            )
+            size = 1
+        elif self.dragging_token is not None and self.initial_token_pos:
+            start = tuple(self.initial_token_pos)
+            end = self._drop_tile(*mouse_pos)
+            size = self.dragging_token.size
+        else:
+            return
+        draw_measurement(
+            screen,
+            self._tile_rect(*start, size),
+            self._tile_rect(*end, size),
+            max(6, self.tile_size // 3),
+            self._own_color(),
+            grid_distance_feet(start, end),
+            self.ui_font,
+            pygame.Rect(0, 0, screen.get_width() - TOOLBAR_WIDTH, screen.get_height()),
+        )
+
+    # ------------------------------------------------------------------
     # Minimap
     # ------------------------------------------------------------------
 
@@ -2303,8 +2438,19 @@ class MapManager:
 
                 elif event.type == pygame.KEYDOWN:
                     if event.key == pygame.K_ESCAPE:
-                        if self._player_name is None or self._confirm_quit():
+                        if self._ruler_start is not None:
+                            self._ruler_start = None  # cancel the measurement
+                        elif self._player_name is None or self._confirm_quit():
                             self.running = False
+                    elif (
+                        self._player_name is None
+                        and event.mod & pygame.KMOD_CTRL
+                        and event.key in (pygame.K_z, pygame.K_y)
+                        and not self._gesture_in_progress()
+                    ):
+                        # DM only: Ctrl+Z undoes, Ctrl+Y or Ctrl+Shift+Z redoes
+                        redo = event.key == pygame.K_y or event.mod & pygame.KMOD_SHIFT
+                        self._submit({"action": "redo" if redo else "undo"})
 
                 elif event.type == pygame.MOUSEBUTTONDOWN:
                     if event.button == 1:
@@ -2312,10 +2458,14 @@ class MapManager:
                         if self._dragging_aoe is None and self._rotating_aoe is None:
                             self.start_drag(*event.pos)
                     elif event.button == 3:
-                        self.start_panning(event.pos)
+                        if self._ruler_start is not None:
+                            self._ruler_start = None  # cancel the measurement
+                        else:
+                            self.start_panning(event.pos)
 
                 elif event.type == pygame.MOUSEBUTTONUP:
                     if event.button == 1:
+                        self._ruler_start = None
                         if self._rotating_aoe is not None:
                             if self._rotating_aoe_committed:
                                 p = self._rotating_aoe
@@ -2483,6 +2633,17 @@ class MapManager:
 
         col = (mx - self.offset_x) // self.tile_size
         row = (my - self.offset_y) // self.tile_size
+
+        # Ruler tool — a press starts a measurement that follows the cursor
+        # until release; nothing else on the map reacts while it is active.
+        if button == 1 and self.active_tool == "ruler":
+            if (
+                self.map_data
+                and 0 <= row < len(self.map_data)
+                and 0 <= col < len(self.map_data[0])
+            ):
+                self._ruler_start = (col, row)
+            return
 
         # AoE widgets — eye toggle (DM), anchor drag, rotation drag; commit on release
         if button == 1 and self.active_tool not in (
@@ -2757,16 +2918,29 @@ class MapManager:
                         f"[Map] Dragging token: {self.dragging_token.name} from {self.dragging_token.pos}"
                     )
 
+    def _gesture_in_progress(self) -> bool:
+        """True while the mouse is in the middle of a drag that will end in an intent."""
+        return (
+            self.dragging_token is not None
+            or self._dragging_aoe is not None
+            or self._rotating_aoe is not None
+        )
+
+    def _drop_tile(self, mx, my) -> tuple:
+        """Tile the dragged token's top-left corner would land on if dropped
+        at pixel (mx, my): snapped so the grabbed sub-tile stays under the cursor."""
+        tile_off_x = self.dragging_offset[0] // self.tile_size
+        tile_off_y = self.dragging_offset[1] // self.tile_size
+        col = (mx - self.offset_x) // self.tile_size - tile_off_x
+        row = (my - self.offset_y) // self.tile_size - tile_off_y
+        return col, row
+
     def drop_token(self, mx, my):
         if not self.dragging_token:
             self.drag_candidate = None  # Clear any pending drag
             return
         token = self.dragging_token
-        # Snap so the grabbed sub-tile stays under the cursor
-        tile_off_x = self.dragging_offset[0] // self.tile_size
-        tile_off_y = self.dragging_offset[1] // self.tile_size
-        col = (mx - self.offset_x) // self.tile_size - tile_off_x
-        row = (my - self.offset_y) // self.tile_size - tile_off_y
+        col, row = self._drop_tile(mx, my)
 
         if self._footprint_ok(col, row, token.size, ignore_token=token):
             self._submit(
