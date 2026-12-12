@@ -718,3 +718,12 @@ def test_player_can_update_only_their_own_aoe(bridge, ws_server):
     )
     assert moved["action"] == "aoe_updated"
     assert moved["aoe"]["anchor"] == [4.0, 4.0]
+
+
+def test_player_cannot_place_magical_light(bridge, ws_server):
+    (reply,) = _player_with_aoe_permission(
+        bridge, ws_server, [{**_AOE, "color": "magical_light"}]
+    )
+    assert reply["type"] == "error"
+    assert "only the DM" in reply["reason"]
+    assert ws_server.aoe_areas == []

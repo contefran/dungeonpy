@@ -29,7 +29,7 @@ import threading
 
 import websockets
 
-from Core.aoe import DARKNESS
+from Core.aoe import DM_ONLY_COLORS
 
 
 class WSBridge:
@@ -271,8 +271,8 @@ class WSBridge:
                     False,
                     "AoE placement not currently allowed — wait for the DM to enable you",
                 )
-            if intent.get("color") == DARKNESS:
-                return False, "only the DM can place Darkness"
+            if intent.get("color") in DM_ONLY_COLORS:
+                return False, "only the DM can place Darkness or Magical Light"
         if action in ("aoe_update", "aoe_remove"):
             aoe_id = intent.get("id")
             aoe = next((a for a in self.server.aoe_areas if a["id"] == aoe_id), None)

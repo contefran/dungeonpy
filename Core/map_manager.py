@@ -2,8 +2,9 @@ import pygame
 import os
 import struct
 from Core.log_utils import log_msg
-from Core.aoe import AOE_COLOR_NAMES, DARKNESS, aoe_tiles as _aoe_tiles, darkness_zones
-from Core.aoe import darkness_signature, is_active_darkness
+from Core.aoe import AOE_COLOR_NAMES, DARKNESS, MAGICAL_LIGHT, ZONE_LABELS
+from Core.aoe import aoe_tiles as _aoe_tiles, is_active_darkness
+from Core.aoe import is_active_magical_light, sight_zones, zone_signature
 from Core.combatant import TRUE_SIGHT
 from Core.los import compute_los, compute_vision
 from Core.dice_mat import DiceMat, draw_toolbar_icon as _draw_dice_icon
@@ -201,6 +202,10 @@ class MapManager:
         # they were computed from (see _darkness_now()).
         self._darkness_key: tuple | None = None
         self._darkness_zones: list = []
+        # Tiles where Magical Light cancelled Darkness, and the Magical Light
+        # zones as the vision rule wants them (see aoe.sight_zones).
+        self._darkness_cancelled: frozenset = frozenset()
+        self._light_zones: list = []
         self._darkness_all: frozenset = frozenset()
         # Player without True Sight: tiles to paint as solid darkness — every
         # tile of each zone the player is looking at (or standing in).
@@ -707,9 +712,14 @@ class MapManager:
     # Plain AoE colours, plus the Darkness zone (which is not just a colour:
     # see Core/aoe.py).  Black and Darkness are drawn denser than the rest;
     # this is how the DM, and a player with True Sight, see a Darkness zone.
-    _AOE_COLORS = {**PLAYER_COLORS, "black": (0, 0, 0), DARKNESS: (26, 10, 48)}
+    _AOE_COLORS = {
+        **PLAYER_COLORS,
+        "black": (0, 0, 0),
+        DARKNESS: (26, 10, 48),
+        MAGICAL_LIGHT: (255, 244, 200),
+    }
     _AOE_ALPHA = 55
-    _AOE_ALPHAS = {"black": 120, DARKNESS: 170}
+    _AOE_ALPHAS = {"black": 120, DARKNESS: 170, MAGICAL_LIGHT: 70}
     # Darkness as a player without True Sight sees it: solid, and not quite
     # the pure black of unexplored fog.
     _DARKNESS_SOLID = (10, 4, 18)
@@ -726,9 +736,9 @@ class MapManager:
 
     def _aoe_picker_colors(self) -> tuple:
         """What the AoE picker offers: the plain colours for everyone, and
-        the Darkness zone for the DM only."""
+        the Darkness and Magical Light zones for the DM only."""
         if self._player_name is None:
-            return AOE_COLOR_NAMES + (DARKNESS,)
+            return AOE_COLOR_NAMES + (DARKNESS, MAGICAL_LIGHT)
         return AOE_COLOR_NAMES
 
     def _run_aoe_picker_subprocess(self) -> dict | None:
@@ -794,7 +804,7 @@ class MapManager:
             "tk.Label(root,text='Color:',font=('Arial',10,'bold')).grid(row=6,column=0,columnspan=2,sticky='w',padx=14,pady=(10,2))\n"
             "colors=sys.argv[1].split(',')\n"
             "for i,c in enumerate(colors):\n"
-            "    label='Darkness (blocks sight)' if c=='darkness' else c\n"
+            f"    label={ZONE_LABELS!r}.get(c,c)\n"
             "    tk.Radiobutton(root,text=label,variable=color_var,value=c).grid(row=7+i,column=0,columnspan=2,sticky='w',padx=28)\n"
             "result=[]\n"
             "def _ok():\n"
@@ -955,6 +965,7 @@ class MapManager:
         is_dm = self._player_name is None
 
         sees_darkness = self._sees_through_darkness()
+        self._darkness_now()  # the cancelled tiles, for the two zones below
 
         def _paint(aoe_dict):
             color = aoe_dict.get("color", "red")
@@ -964,7 +975,7 @@ class MapManager:
                 alpha //= 2  # not shown to the players yet
             surf = pygame.Surface((ts, ts), pygame.SRCALPHA)
             surf.fill((*rgb, alpha))
-            for c, r in _aoe_tiles(
+            tiles = _aoe_tiles(
                 aoe_dict,
                 rows,
                 cols,
@@ -972,7 +983,15 @@ class MapManager:
                 self.server.door_states,
                 self.server.iron_door_states,
                 self.server.secret_door_states,
-            ):
+            )
+            # Where Darkness and Magical Light overlap they cancel: neither
+            # is drawn there.  A player sees the light's glow only on tiles
+            # in sight, as for any light.
+            if is_active_darkness(aoe_dict) or is_active_magical_light(aoe_dict):
+                tiles -= self._darkness_cancelled
+                if is_active_magical_light(aoe_dict) and not is_dm:
+                    tiles &= self._current_los
+            for c, r in tiles:
                 screen.blit(surf, (c * ts + ox, r * ts + oy))
 
         dragging_id = self._dragging_aoe["id"] if self._dragging_aoe else None
@@ -1829,24 +1848,29 @@ class MapManager:
                     memory.pop((r, c), None)
 
     def _darkness_now(self) -> frozenset:
-        """Tiles under a Darkness zone in effect.  Recomputed only when a
-        zone or a door changes; also refreshes ``_darkness_zones``."""
+        """Tiles still under Darkness, after Magical Light has cancelled what
+        it overlaps.  Recomputed only when a zone or a door changes; also
+        refreshes ``_darkness_zones``, ``_darkness_cancelled`` and
+        ``_light_zones``."""
         key = (
             id(self.map_data),
-            darkness_signature(self.server.aoe_areas),
+            zone_signature(self.server.aoe_areas),
             tuple(sorted(self.server.door_states.items())),
             tuple(sorted(self.server.iron_door_states.items())),
             tuple(sorted(self.server.secret_door_states.items())),
         )
         if key != self._darkness_key:
-            self._darkness_zones = darkness_zones(
+            zones = sight_zones(
                 self.server.aoe_areas,
                 self.map_data,
                 self.server.door_states,
                 self.server.iron_door_states,
                 self.server.secret_door_states,
             )
-            self._darkness_all = frozenset().union(*self._darkness_zones)
+            self._darkness_zones = zones["darkness_zones"]
+            self._darkness_all = zones["darkness"]
+            self._darkness_cancelled = zones["cancelled"]
+            self._light_zones = zones["light_zones"]
             self._darkness_key = key
         return self._darkness_all
 
@@ -1983,6 +2007,7 @@ class MapManager:
                 darkness=darkness,
                 true_sight=true_sight,
                 levels=levels,
+                light_zones=self._light_zones,
             )
             if not self._learn_door_states(los):
                 break

@@ -174,6 +174,7 @@ def extend_with_lights(
     light_blocked=None,
     dark_seen=None,
     levels=None,
+    light_zones=(),
 ):
     """
     Add to *visible* the lit tiles that the viewer at *origin* has a clear
@@ -211,6 +212,12 @@ def extend_with_lights(
     exceed 1.0).  A tile at the very edge of a light's radius is still seen,
     with a level of 0.
 
+    *light_zones* are Magical Light zones (see aoe.sight_zones): each lights
+    a given set of tiles instead of what a point reaches, fading from "pos"
+    to "radius" like a light source, and spills like one, except onto its
+    "unlit" tiles.  Darkness does not stop one; what it cancelled is already
+    taken out of *blocked* / *light_blocked* by the caller.
+
     Mutates and returns *visible*.
     """
     if not map_grid:
@@ -218,36 +225,20 @@ def extend_with_lights(
     viewer_doors = (door_states, iron_door_states, secret_door_states)
     is_opaque = _opacity(map_grid, *viewer_doors, blocked)
     light_blocked = light_blocked or frozenset()
+    light_doors = light_door_states or viewer_doors
+    light_opaque = _opacity(map_grid, *light_doors, light_blocked)
+    n_cols, n_rows = len(map_grid[0]), len(map_grid)
     ox, oy = origin
-    for light in light_sources:
-        lpos = light.get("pos")
-        if not lpos or (lpos[0], lpos[1]) in light_blocked:
-            continue
-        lit = compute_los(
-            map_grid,
-            lpos,
-            light.get("radius", 4),
-            *(light_door_states or viewer_doors),
-            blocked=light_blocked,
-        )
-        if dark_seen is not None and blocked:
-            for tile in lit & blocked:  # where this light stops at a zone
-                if _clear_line(ox, oy, tile[0], tile[1], is_opaque):
-                    dark_seen.add(tile)
-        lit -= light_blocked
-        # How well this light lights each tile it reaches: by distance where
-        # it has a straight line, weaker where it only spills into a shadow.
-        level_of = {tile: light_level(light, *tile) for tile in lit}
-        _spill(
-            level_of,
-            light,
-            _opacity(
-                map_grid, *(light_door_states or viewer_doors), light_blocked
-            ),
-            len(map_grid[0]),
-            len(map_grid),
-            light_blocked,
-        )
+
+    def face_of_darkness(tile):
+        """Note a Darkness tile the viewer sees a light fall on."""
+        if dark_seen is not None and blocked and tile in blocked:
+            if _clear_line(ox, oy, tile[0], tile[1], is_opaque):
+                dark_seen.add(tile)
+
+    def see(level_of):
+        """Add what the viewer sees of one light, given the level of every
+        tile that light reaches."""
         lit = set(level_of)
         lit_walls = []
         for tile in lit:
@@ -284,6 +275,56 @@ def extend_with_lights(
                 visible.add((tc, tr))
                 if levels is not None:
                     levels[(tc, tr)] = levels.get((tc, tr), 0.0) + face[2]
+
+    for light in light_sources:
+        lpos = light.get("pos")
+        if not lpos or (lpos[0], lpos[1]) in light_blocked:
+            continue
+        lit = compute_los(
+            map_grid, lpos, light.get("radius", 4), *light_doors, blocked=light_blocked
+        )
+        for tile in lit & light_blocked:  # where this light stops at a zone
+            face_of_darkness(tile)
+        lit -= light_blocked
+        # How well this light lights each tile it reaches: by distance where
+        # it has a straight line, weaker where it only spills into a shadow.
+        level_of = {tile: light_level(light, *tile) for tile in lit}
+        _spill(level_of, light, light_opaque, n_cols, n_rows, light_blocked)
+        see(level_of)
+
+    for zone in light_zones:
+        level_of = {
+            tile: light_level(zone, *tile)
+            for tile in zone["tiles"]
+            if tile not in light_blocked
+        }
+        if not level_of:
+            continue
+        # A zone covers floor only: take in the walls around it, so that they
+        # show, and note the Darkness it borders.
+        walls = set()
+        for col, row in level_of:
+            for dc, dr in _AROUND:
+                beside = (col + dc, row + dr)
+                if beside in level_of:
+                    continue
+                if not (0 <= beside[0] < n_cols and 0 <= beside[1] < n_rows):
+                    continue
+                if beside in light_blocked:
+                    face_of_darkness(beside)
+                elif light_opaque(*beside):
+                    walls.add(beside)
+        _spill(
+            level_of,
+            zone,
+            light_opaque,
+            n_cols,
+            n_rows,
+            light_blocked | zone.get("unlit", frozenset()),
+        )
+        for wall in walls:
+            level_of.setdefault(wall, 0.0)
+        see(level_of)
     return visible
 
 
@@ -338,6 +379,7 @@ def compute_vision(
     darkness=frozenset(),
     true_sight=False,
     levels=None,
+    light_zones=(),
 ):
     """
     Everything a viewer at *origin* sees: line of sight within *radius*, plus
@@ -352,7 +394,9 @@ def compute_vision(
                   (shown as blackness, their content hidden).  Empty with
                   *true_sight*.
 
-    *darkness* is the set of tiles under a Darkness zone in effect.  Without
+    *darkness* is the set of tiles still under Darkness, and *light_zones*
+    the Magical Light zones, both after cancelling each other (see
+    aoe.sight_zones; a Magical Light zone is a light like any other here).  Without
     *true_sight* it blocks sight like a wall, and a viewer standing in it sees
     nothing at all (``dark_seen`` is then just its own tile).  With or without
     it, Darkness swallows light (see extend_with_lights).
@@ -389,6 +433,7 @@ def compute_vision(
         light_blocked=darkness,
         dark_seen=dark_seen,
         levels=levels,
+        light_zones=light_zones,
     )
     return visible, dark_seen
 

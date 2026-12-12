@@ -26,7 +26,7 @@ from Core.combatant import (
     normalize_sight_radius,
     normalize_temp_hp,
 )
-from Core.aoe import darkness_signature, darkness_tiles
+from Core.aoe import sight_zones, zone_signature
 from Core.protocol import validate_intent, make_event, make_snapshot, make_error
 from Core.los import compute_vision
 from Core.dice import normalize_counts, roll_dice
@@ -503,9 +503,9 @@ class GameServer:
         """
         return self.sight_radius_for(combatant) if self.map_lit else 0
 
-    def _darkness_tiles(self) -> frozenset:
-        """Tiles under a Darkness zone that is in effect."""
-        return darkness_tiles(
+    def _sight_zones(self) -> dict:
+        """The Darkness and Magical Light in effect (see aoe.sight_zones)."""
+        return sight_zones(
             self.aoe_areas,
             self.map_grid,
             self.door_states,
@@ -513,18 +513,21 @@ class GameServer:
             self.secret_door_states,
         )
 
-    def _update_explored(self, name: str, pos, darkness=None) -> list[dict]:
+    def _update_explored(self, name: str, pos, zones=None) -> list[dict]:
         """
-        Compute what *name* sees from *pos* (line of sight, lights, Darkness),
-        add the newly visible tiles to explored_tiles[name], and return a
-        targeted explored_updated event if any new tiles were found.
-        *darkness* saves recomputing the Darkness tiles for several characters.
+        Compute what *name* sees from *pos* (line of sight, lights, Darkness,
+        Magical Light), add the newly visible tiles to explored_tiles[name],
+        and return a targeted explored_updated event if any new tiles were
+        found.  *zones* (from _sight_zones) saves recomputing them for
+        several characters.
         """
         if not self.map_grid or not pos:
             return []
         c = self._get(name)
         size = c.size if c else 1
         los_origin = [pos[0] + size // 2, pos[1] + size // 2] if size > 1 else pos
+        if zones is None:
+            zones = self._sight_zones()
         seen, _dark_seen = compute_vision(
             self.map_grid,
             los_origin,
@@ -533,8 +536,9 @@ class GameServer:
             self.door_states,
             self.iron_door_states,
             self.secret_door_states,
-            darkness=self._darkness_tiles() if darkness is None else darkness,
+            darkness=zones["darkness"],
             true_sight=bool(c) and TRUE_SIGHT in c.conditions,
+            light_zones=zones["light_zones"],
         )
         already = self.explored_tiles.get(name, set())
         new_tiles = seen - already
@@ -557,10 +561,10 @@ class GameServer:
         have a token on the map.  Returns the explored_updated events.
         """
         events = []
-        darkness = self._darkness_tiles()
+        zones = self._sight_zones()
         for c in self.combatants:
             if c.pos and (c.is_pc or c.name in self.player_move_locks):
-                events += self._update_explored(c.name, c.pos, darkness)
+                events += self._update_explored(c.name, c.pos, zones)
         return events
 
     # ------------------------------------------------------------------
@@ -740,11 +744,12 @@ class GameServer:
         undoable = action in UNDOABLE_ACTIONS
         before = self._history_state() if undoable else None
         is_aoe = action in ("aoe_add", "aoe_update", "aoe_remove")
-        dark_before = darkness_signature(self.aoe_areas) if is_aoe else None
+        zones_before = zone_signature(self.aoe_areas) if is_aoe else None
         events = self._apply_intent(intent)
-        # An AoE matters to sight only if it changed the Darkness in effect.
+        # An AoE matters to sight only if it changed the Darkness or the
+        # Magical Light in effect.
         if action in _SIGHT_ACTIONS or (
-            is_aoe and darkness_signature(self.aoe_areas) != dark_before
+            is_aoe and zone_signature(self.aoe_areas) != zones_before
         ):
             events = events + self._refresh_explored()
 

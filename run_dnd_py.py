@@ -33,7 +33,7 @@ def _load_fonts(dir_path: str):
             ctypes.windll.gdi32.AddFontResourceExW(path, _FR_PRIVATE, 0)
 
 
-from Core.aoe import AOE_COLOR_NAMES, DARKNESS  # noqa: E402
+from Core.aoe import AOE_COLOR_NAMES, ZONE_LABELS  # noqa: E402
 from Core.game import DEFAULT_SAVE_FILE, Game  # noqa: E402
 
 # When frozen by PyInstaller, default the asset directory to wherever the
@@ -179,10 +179,10 @@ def _run_picker_mode(argv):
             row=6, column=0, columnspan=2, sticky="w", padx=14, pady=(10, 2)
         )
         # The map passes the colours it offers: plain ones for everyone,
-        # plus the Darkness zone for the DM.
+        # plus the Darkness and Magical Light zones for the DM.
         colors = argv[1].split(",") if len(argv) > 1 else list(AOE_COLOR_NAMES)
         for i, c in enumerate(colors):
-            label = "Darkness (blocks sight)" if c == DARKNESS else c
+            label = ZONE_LABELS.get(c, c)
             tk.Radiobutton(root, text=label, variable=color_var, value=c).grid(
                 row=7 + i, column=0, columnspan=2, sticky="w", padx=28
             )

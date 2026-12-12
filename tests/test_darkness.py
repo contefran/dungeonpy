@@ -316,7 +316,7 @@ def test_dm_sees_no_light_glow_inside_darkness():
 
 def test_only_the_dm_is_offered_darkness_in_the_picker():
     dm = MapManager(GameServer(snapshot_interval=0), "", map_data=CORRIDOR)
-    assert dm._aoe_picker_colors()[-1] == DARKNESS
+    assert DARKNESS in dm._aoe_picker_colors()
     dm._player_name = "Alice"
     assert DARKNESS not in dm._aoe_picker_colors()
     assert "black" in dm._aoe_picker_colors()

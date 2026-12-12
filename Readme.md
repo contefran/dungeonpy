@@ -60,6 +60,7 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 - **Sight radius**: the DM sets a default sight radius for everyone, and can give any character its own (e.g. darkvision, a blinded scout)
 - **Invisible** condition: the token is hidden from players unless they have the *See Invisible* or *True Sight* condition
 - **Darkness**: a zone of magical darkness the DM can place. Characters cannot see into it, through it, or out of it, and it swallows light. The **True Sight** condition sees through it
+- **Magical Light**: a zone of light the DM can place, which Darkness cannot stop. Where the two overlap they cancel each other
 - **Hidden** condition: the token is invisible to all players, regardless of conditions
 
 ### Multiplayer
@@ -365,6 +366,7 @@ Conditions with a duration (e.g. Invisible for 2 rounds) expire automatically at
 | Remove an object | Click the **×** button on the object |
 | Add an AoE | Toolbar → **Add AoE** → pick shape, size, color → click to place (sphere: one click; cone/line: click anchor then click direction) |
 | Cast Darkness | Toolbar → **Add AoE** → pick **Darkness (blocks sight)** at the end of the color list → place it, then click its **eye** button: it takes effect only once shown to the players. Give a character the **True Sight** condition in the tracker to let it see through |
+| Cast Magical Light | Toolbar → **Add AoE** → pick **Magical Light (cancels Darkness)** → place it, then click its **eye** button. It lights its area like a light source. Where it overlaps Darkness the two cancel: those tiles are neither dark nor lit by it, and the rest of the Darkness stays |
 | Move an AoE | Drag the **×** handle at the anchor |
 | Remove an AoE | Click the **×** handle at the anchor |
 | Toggle AoE visibility for players | Click the **eye** button beside the AoE handle |
