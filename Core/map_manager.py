@@ -518,6 +518,10 @@ class MapManager:
             )
 
     def load_icon(self, file):
+        if pygame.display.get_surface() is None:
+            # No map window yet (or it was closed): an image cannot be converted
+            # without one.  init_pygame() loads every icon when the map opens.
+            return None
         try:
             img = pygame.image.load(
                 os.path.join(self.dir_path, "Assets", "Combatants", file)
@@ -531,6 +535,8 @@ class MapManager:
         return self.icons.get(file)
 
     def load_object_icon(self, file):
+        if pygame.display.get_surface() is None:
+            return None  # see load_icon()
         try:
             img = pygame.image.load(
                 os.path.join(self.dir_path, "Assets", "Objects", file)

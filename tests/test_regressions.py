@@ -547,3 +547,31 @@ def test_chat_empty_or_whitespace_text_rejected(server):
     assert server.process_intent({"action": "chat_message", "text": ""}) == []
     assert server.process_intent({"action": "chat_message", "text": "   "}) == []
     assert server.process_intent({"action": "chat_message", "text": "\t\n"}) == []
+
+
+def test_adding_a_combatant_before_the_map_opens_does_not_try_to_load_its_icon(
+    capsys,
+):
+    """
+    Bug: a combatant added (or duplicated) before the map window was first
+    opened printed "Could not load icon ...: cannot convert without
+    pygame.display initialized".  The icon is loaded when the map opens.
+    """
+    import pygame
+    from Core.combatant import Combatant
+    from Core.map_manager import MapManager
+
+    pygame.display.quit()  # no map window
+    server = GameServer(snapshot_interval=0)
+    mm = MapManager(server, "", map_data=[[1, 1]])
+    server.combatants.append(Combatant("Wraith", 10, icon="Wraith.png"))
+    mm.handle_server_event(
+        {
+            "type": "event",
+            "action": "combatant_added",
+            "combatant": {"name": "Wraith", "icon": "Wraith.png"},
+        }
+    )
+    assert capsys.readouterr().out == ""
+    assert "Wraith.png" not in mm.icons  # still to be loaded by init_pygame()
+    assert [c.name for c in mm.unplaced] == ["Wraith"]

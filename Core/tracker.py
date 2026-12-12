@@ -570,6 +570,10 @@ class Tracker:
             [
                 sg.Button("Add New"),
                 sg.Button("Apply Stats"),
+                sg.Button(
+                    "Duplicate",
+                    tooltip="Add a fresh copy of the selected combatant",
+                ),
                 sg.Button("Delete Selected"),
                 sg.Button("▲ Move Up"),
                 sg.Button("▼ Move Down"),
@@ -911,6 +915,11 @@ class Tracker:
                     self._selected_index = i
                     break
             self.refresh_table(self._selected_index)
+
+        elif event == "Duplicate" and self._selected_index is not None:
+            if 0 <= self._selected_index < len(self.server.combatants):
+                name = self.server.combatants[self._selected_index].name
+                self._submit({"action": "duplicate_combatant", "name": name})
 
         elif event == "Delete Selected" and self._selected_index is not None:
             if 0 <= self._selected_index < len(self.server.combatants):

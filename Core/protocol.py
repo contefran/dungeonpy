@@ -14,6 +14,7 @@ Error   (server → client): {"type": "error",    "seq": int, "reason": str, "cl
 
 INTENTS: dict[str, list[str]] = {
     "add_combatant": ["combatant"],
+    "duplicate_combatant": ["name"],  # DM only — fresh, unplaced copy; server names it
     "update_combatant": ["name", "fields"],
     "delete_combatant": ["name"],
     "move_up": ["name"],

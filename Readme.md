@@ -323,6 +323,7 @@ They enter this in the **DM address** field of the Player connection dialog. For
 |--------|-----|
 | Add a combatant | Fill in Name, Initiative, HP → **Add New** |
 | Edit a combatant | Click the row → modify fields → **Apply Stats** |
+| Duplicate a combatant | Select the row → **Duplicate** — adds a fresh copy ("Goblin" → "Goblin 2") with the same stats and icon, at full HP, without conditions, waiting to be placed on the map |
 | Delete a combatant | Select the row → **Delete Selected** |
 | Wound / Heal | Select row → enter value → **Wound** or **Heal** |
 | Apply a condition | Select row → tick the condition checkbox → optionally set a duration in rounds → **Apply Stats** |

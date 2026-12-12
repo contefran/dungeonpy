@@ -16,6 +16,7 @@ Error    (server → client):  ``{"type": "error",    "seq": int,     "reason": 
 import copy
 import json
 import os
+import re
 import time
 from Core.combatant import (
     Combatant,
@@ -37,6 +38,7 @@ UNDOABLE_ACTIONS = frozenset(
         "apply_damage",
         "apply_heal",
         "add_combatant",
+        "duplicate_combatant",
         "update_combatant",
         "delete_combatant",
         "move_up",
@@ -86,6 +88,7 @@ def _describe_intent(intent: dict) -> str:
     if action == "toggle_door":
         return "trap" if intent.get("tile_type") == 6 else "door"
     return {
+        "duplicate_combatant": f"duplicate {name}",
         "update_combatant": f"edit {name}",
         "delete_combatant": f"delete {name}",
         "move_up": f"reorder {name}",
@@ -281,6 +284,20 @@ class GameServer:
             if c.name == name:
                 return c
         return None
+
+    def _copy_name(self, name: str) -> str:
+        """First free name for a copy of *name*: "Goblin" → "Goblin 2",
+        "Goblin 2" → "Goblin 3", skipping numbers already taken."""
+        match = re.match(r"^(.*\D)(\d+)$", name)
+        if match:
+            prefix, number = match.group(1), int(match.group(2))
+        else:
+            prefix, number = f"{name} ", 1
+        taken = {c.name for c in self.combatants}
+        while True:
+            number += 1
+            if f"{prefix}{number}" not in taken:
+                return f"{prefix}{number}"
 
     def _sort(self):
         active = self.get_active()
@@ -791,6 +808,31 @@ class GameServer:
         # --- Combatant list ---
         if action == "add_combatant":
             c = Combatant.from_dict(intent.get("combatant", {}))
+            self.combatants.append(c)
+            self._sort()
+            return [
+                {"type": "event", "action": "combatant_added", "combatant": c.to_dict()}
+            ]
+
+        if action == "duplicate_combatant":
+            source = self._get(intent.get("name"))
+            if not source:
+                return []
+            # A fresh copy of the creature, not of its current condition: full
+            # HP, no conditions, not yet on the map.  Never a PC: a player's
+            # identity (colour, portrait) belongs to one combatant only.
+            data = source.to_dict()
+            data.update(
+                name=self._copy_name(source.name),
+                hp=source.hp if source.max_hp is None else source.max_hp,
+                conditions=[],
+                condition_timers={},
+                pos=None,
+                is_pc=False,
+                color=None,
+                portrait_source=None,
+            )
+            c = Combatant.from_dict(data)
             self.combatants.append(c)
             self._sort()
             return [
