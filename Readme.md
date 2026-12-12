@@ -56,6 +56,7 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 
 ### Visibility System
 - **Fog of war**: players only see tiles within their token's line of sight
+- **Dark and lit maps**: a map is dark unless the DM marks it as lit (daylight). On a dark map characters see only what a light falls on — patches of light in a black room — and creatures standing in the dark stay hidden
 - **Sight radius**: the DM sets a default sight radius for everyone, and can give any character its own (e.g. darkvision, a blinded scout)
 - **Invisible** condition: the token is hidden from players unless they have the *See Invisible* or *True Sight* condition
 - **Darkness**: a zone of magical darkness the DM can place. Characters cannot see into it, through it, or out of it, and it swallows light. The **True Sight** condition sees through it
@@ -368,6 +369,7 @@ Conditions with a duration (e.g. Invisible for 2 rounds) expire automatically at
 | Remove an AoE | Click the **×** handle at the anchor |
 | Toggle AoE visibility for players | Click the **eye** button beside the AoE handle |
 | Show/hide map to players | Toolbar → **Show Map** / **Hide Map** |
+| Light the map (daylight) | Tracker → tick **Lit** (next to Show Map). Maps are dark by default: characters see only tiles within a light's radius, so place lights where the players should see. Ticked is daylight: characters see everything within their sight radius |
 | Recenter all players | Toolbar → **Recenter** |
 
 ---
@@ -390,7 +392,7 @@ When you launch DungeonPy and select **Player**, a dialog asks for your characte
 | Toggle chat | Toolbar button in the map window |
 | Quit | **Quit** button in the chat window, or close the map |
 
-You see only the tiles your character can currently see. Tiles you have visited before remain visible but dimmed. Creatures with the **Invisible** condition are hidden unless your character has **See Invisible** or **True Sight**; creatures with the **Hidden** condition are never visible on your map. A zone of magical **Darkness** shows as solid blackness: you cannot see into it or past it. Standing inside one, your whole map goes black — only the grid, tile highlights and your own token remain — until you step out. The **True Sight** condition sees through it.
+You see only the tiles your character can currently see. Tiles you have seen before remain as an almost black memory, and tiles you have never seen are black. On a dark map you see only what a light falls on; the rest of the room stays dark even right next to you. Creatures with the **Invisible** condition are hidden unless your character has **See Invisible** or **True Sight**; creatures with the **Hidden** condition are never visible on your map. A zone of magical **Darkness** shows as solid blackness: you cannot see into it or past it. Standing inside one, your whole map goes black — only the grid, tile highlights and your own token remain — until you step out. The **True Sight** condition sees through it.
 
 ---
 
@@ -485,7 +487,8 @@ Session files are JSON and live in `Savegames/`:
     { "id": 1, "shape": "sphere", "anchor": [6, 4], "size": 3,
       "angle": 0.0, "aperture": 53.0, "color": "red", "owner": null, "hidden": false }
   ],
-  "visibility_radius": 10
+  "visibility_radius": 10,
+  "map_lit": false
 }
 ```
 

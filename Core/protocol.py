@@ -44,6 +44,7 @@ INTENTS: dict[str, list[str]] = {
     "clear_highlights": ["owner"],
     "recenter_all": ["pos"],  # DM only — broadcast view recenter to all players
     "set_visibility_radius": ["radius"],  # DM only
+    "set_map_lit": ["lit"],  # DM only — True: daylight, False: only lit tiles are seen
     "add_map_object": ["pos", "icon", "width", "height"],  # DM only
     "remove_map_object": ["pos"],  # DM only — pos is the object's top-left
     "add_light_source": ["pos", "radius", "color"],  # DM only

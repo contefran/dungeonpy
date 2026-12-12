@@ -89,6 +89,7 @@ def test_place_token_updates_explored_tiles(server, tmp_path):
     map_file.write_text("1111\n1111\n1111\n1111\n")
     add(server, "Alice", 10, is_pc=True)
     server.process_intent({"action": "load_map", "path": str(map_file)})
+    server.map_lit = True  # daylight: a dark map shows only what is lit
     server.process_intent({"action": "place_token", "name": "Alice", "pos": [1, 1]})
     assert len(server.explored_tiles.get("Alice", set())) > 0
 
@@ -526,6 +527,7 @@ def test_explored_tiles_use_own_sight_radius(server, tmp_path):
     add(server, "Far", 9, is_pc=True)
     _set_sight(server, "Near", 2)
     server.process_intent({"action": "load_map", "path": str(map_file)})
+    server.map_lit = True  # daylight: the sight radius applies
     server.process_intent({"action": "place_token", "name": "Near", "pos": [0, 1]})
     server.process_intent({"action": "place_token", "name": "Far", "pos": [0, 1]})
     near = max(c for c, _ in server.explored_tiles["Near"])

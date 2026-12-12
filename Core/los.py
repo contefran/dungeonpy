@@ -26,6 +26,12 @@ Tile opacity rules  (must match draw_map numbering):
 
 WALL_BONUS = 4  # extra tiles of radius granted to opaque boundary tiles
 
+# The eight tiles around one (corners included: a room's corner wall has
+# no floor beside it except diagonally).
+_AROUND = tuple(
+    (dc, dr) for dc in (-1, 0, 1) for dr in (-1, 0, 1) if (dc, dr) != (0, 0)
+)
+
 
 def compute_los(
     map_grid,
@@ -143,6 +149,7 @@ def extend_with_lights(
     light_door_states=None,
     blocked=None,
     light_blocked=None,
+    dark_seen=None,
 ):
     """
     Add to *visible* the lit tiles that the viewer at *origin* has a clear
@@ -151,9 +158,9 @@ def extend_with_lights(
     Light extends how far one sees, never around what one sees: a tile lit by
     a light source counts only if nothing stands between the viewer and that
     tile.  Whether the source itself is in sight does not matter.  A lit wall
-    whose line is clipped by a neighbouring wall is still shown if a floor
-    tile beside it is visible (as in compute_los), so lit rooms keep their
-    walls.
+    is seen from the side the light falls on: when a tile beside it is lit by
+    the same light and in sight.  So lit rooms keep their walls, and a wall
+    lit from the next room stays dark.
 
     *door_states* / *iron_door_states* / *secret_door_states* are the door
     states the viewer's lines are tested against.  *light_door_states* is an
@@ -167,6 +174,10 @@ def extend_with_lights(
     lights nothing, no light passes through them, and they are never lit.
     Both are magical Darkness; they differ only for a viewer who sees through
     it, whose lines are not blocked while the light still is.
+
+    *dark_seen*, if given, is a set that receives the Darkness tiles the
+    viewer sees a light fall on: the lit face of a zone, which shows as
+    blackness against the light (only for a viewer the Darkness blocks).
 
     Mutates and returns *visible*.
     """
@@ -187,18 +198,29 @@ def extend_with_lights(
             *(light_door_states or viewer_doors),
             blocked=light_blocked,
         )
+        if dark_seen is not None and blocked:
+            for tile in lit & blocked:  # where this light stops at a zone
+                if _clear_line(ox, oy, tile[0], tile[1], is_opaque):
+                    dark_seen.add(tile)
         lit -= light_blocked
-        clipped_walls = []
+        lit_walls = []
         for tile in lit:
-            if tile in visible:
-                continue
-            if _clear_line(ox, oy, tile[0], tile[1], is_opaque):
+            if is_opaque(*tile):
+                lit_walls.append(tile)
+            elif tile not in visible and _clear_line(
+                ox, oy, tile[0], tile[1], is_opaque
+            ):
                 visible.add(tile)
-            elif is_opaque(*tile):
-                clipped_walls.append(tile)
-        for tc, tr in clipped_walls:
-            for neighbour in ((tc + 1, tr), (tc - 1, tr), (tc, tr + 1), (tc, tr - 1)):
-                if neighbour in visible and not is_opaque(*neighbour):
+        # A wall (or shut door) has two sides, and this light falls on one.
+        # It is seen only from that side: when a tile beside it is lit by
+        # this same light and in the viewer's sight.  Otherwise a wall lit
+        # from the next room would glow in a dark one.
+        for tc, tr in lit_walls:
+            if (tc, tr) in visible:
+                continue
+            for dc, dr in _AROUND:
+                beside = (tc + dc, tr + dr)
+                if beside in lit and beside in visible and not is_opaque(*beside):
                     visible.add((tc, tr))
                     break
     return visible
@@ -219,6 +241,9 @@ def compute_vision(
     """
     Everything a viewer at *origin* sees: line of sight within *radius*, plus
     lit tiles in line beyond it, minus what magical Darkness hides.
+
+    *radius* is how far the viewer sees without the help of light.  With 0
+    (a dark map, no Darkvision) only lit tiles are seen: patches of light.
 
     Returns ``(visible, dark_seen)``:
       visible   — tiles in sight.  Never a Darkness tile, unless *true_sight*.
@@ -241,6 +266,8 @@ def compute_vision(
         return set(), {origin}
     doors = (door_states, iron_door_states, secret_door_states)
     visible = compute_los(map_grid, origin, radius, *doors, blocked=blocked)
+    dark_seen = visible & blocked
+    visible -= dark_seen
     extend_with_lights(
         visible,
         map_grid,
@@ -250,9 +277,8 @@ def compute_vision(
         light_door_states=light_door_states,
         blocked=blocked,
         light_blocked=darkness,
+        dark_seen=dark_seen,
     )
-    dark_seen = visible & blocked
-    visible -= dark_seen
     return visible, dark_seen
 
 

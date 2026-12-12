@@ -190,6 +190,7 @@ def sighted_player(monkeypatch):
     from Core.combatant import Combatant
 
     server = GameServer(snapshot_interval=0)
+    server.map_lit = True  # daylight: the sight radius applies
     server.combatants.append(Combatant("Alice", 10, pos=[1, 0], is_pc=True))
     m = MapManager(server, "", map_data=[[1, 1, 1, 3, 1, 1, 1, 1]])
     m._player_name = "Alice"

@@ -58,6 +58,7 @@ UNDOABLE_ACTIONS = frozenset(
         "aoe_add",
         "aoe_update",
         "aoe_remove",
+        "set_map_lit",
     }
 )
 
@@ -71,6 +72,7 @@ _SIGHT_ACTIONS = frozenset(
         "add_combatant",
         "update_combatant",
         "set_visibility_radius",
+        "set_map_lit",
     }
 )
 
@@ -91,6 +93,8 @@ def _describe_intent(intent: dict) -> str:
         return f"add {intent.get('combatant', {}).get('name')}"
     if action == "toggle_door":
         return "trap" if intent.get("tile_type") == 6 else "door"
+    if action == "set_map_lit":
+        return "light the map" if intent.get("lit") else "darken the map"
     return {
         "duplicate_combatant": f"duplicate {name}",
         "update_combatant": f"edit {name}",
@@ -163,6 +167,9 @@ class GameServer:
         map_grid: 2-D tile grid loaded from the active ``.txt`` map file.
         map_path: Absolute path to the loaded map file.
         map_visible: Whether the map window is currently shown to players.
+        map_lit: False (the default) = a dark map: only what a light falls on
+            is seen.  True = the map is lit (daylight): characters see
+            everything within their sight radius.
         visibility_radius: Default player LOS radius in tiles (DM-configurable,
             default 10).  A combatant with its own ``sight_radius`` overrides it.
         explored_tiles: ``{player_name: {(col, row), ...}}`` — permanently revealed tiles.
@@ -219,6 +226,7 @@ class GameServer:
         self.map_grid: list | None = None  # 2-D tile grid; included in snapshots
         self.map_path: str | None = None  # absolute path to the loaded .txt map file
         self.map_visible: bool = False  # whether the map window is shown to everyone
+        self.map_lit: bool = False  # dark unless the DM lights it (daylight)
         self.visibility_radius: int = 10  # default LOS radius in tiles (DM-configurable)
         self.explored_tiles: dict[str, set] = {}  # {player_name: {(col,row), ...}}
         self._subscribers: list = []
@@ -345,6 +353,7 @@ class GameServer:
             "map_grid": self.map_grid,
             "map_path": self.map_path,
             "map_visible": self.map_visible,
+            "map_lit": self.map_lit,
             "tile_highlights": list(self.tile_highlights),
             "map_objects": list(self.map_objects),
             "light_sources": list(self.light_sources),
@@ -438,6 +447,7 @@ class GameServer:
         self.map_path = data.get("map_path")
         self.map_visible = False  # always start hidden on session resume
         self.visibility_radius = data.get("visibility_radius", 10)
+        self.map_lit = bool(data.get("map_lit", False))
         self.map_objects = list(data.get("map_objects", []))
         self.light_sources = list(data.get("light_sources", []))
         self.aoe_areas = list(data.get("aoe_areas", []))
@@ -463,6 +473,7 @@ class GameServer:
             "turn": self.turn,
             "map_path": self.map_path,
             "visibility_radius": self.visibility_radius,
+            "map_lit": self.map_lit,
             "map_objects": list(self.map_objects),
             "light_sources": list(self.light_sources),
             "aoe_areas": list(self.aoe_areas),
@@ -482,6 +493,15 @@ class GameServer:
         """Return the LOS radius for *combatant*: its own, or the default if it has none."""
         own = getattr(combatant, "sight_radius", None)
         return self.visibility_radius if own is None else own
+
+    def unaided_sight_for(self, combatant) -> int:
+        """How far *combatant* sees without the help of light, on this map.
+
+        On a lit map that is its sight radius.  On a dark map it is nothing:
+        only what a light falls on is seen.  Use this, not sight_radius_for(),
+        to compute what a character sees.
+        """
+        return self.sight_radius_for(combatant) if self.map_lit else 0
 
     def _darkness_tiles(self) -> frozenset:
         """Tiles under a Darkness zone that is in effect."""
@@ -508,7 +528,7 @@ class GameServer:
         seen, _dark_seen = compute_vision(
             self.map_grid,
             los_origin,
-            self.sight_radius_for(c),
+            self.unaided_sight_for(c),
             self.light_sources,
             self.door_states,
             self.iron_door_states,
@@ -563,6 +583,7 @@ class GameServer:
                 "light_sources": self.light_sources,
                 "aoe_areas": self.aoe_areas,
                 "aoe_id_seq": self._aoe_id_seq,
+                "map_lit": self.map_lit,
             }
         )
 
@@ -579,6 +600,7 @@ class GameServer:
         self.light_sources = state["light_sources"]
         self.aoe_areas = state["aoe_areas"]
         self._aoe_id_seq = state["aoe_id_seq"]
+        self.map_lit = state["map_lit"]
 
     def _clear_history(self):
         self._undo_stack.clear()
@@ -1138,6 +1160,7 @@ class GameServer:
             self.light_sources = []
             self.aoe_areas = []
             self.explored_tiles = {}
+            self.map_lit = False  # a new map starts dark; the DM lights it
             self.map_visible = True  # auto-open so DM can place tokens
             return [
                 {"type": "event", "action": "map_loaded", "path": path},
@@ -1281,6 +1304,12 @@ class GameServer:
             if pos:
                 return [{"type": "event", "action": "recenter_all", "pos": pos}]
             return []
+
+        if action == "set_map_lit":
+            self.map_lit = bool(intent.get("lit", False))
+            return [
+                {"type": "event", "action": "map_lit_changed", "lit": self.map_lit}
+            ]
 
         if action == "set_visibility_radius":
             r = int(intent.get("radius", 10))

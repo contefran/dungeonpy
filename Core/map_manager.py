@@ -208,6 +208,9 @@ class MapManager:
         # Player without True Sight standing in Darkness: sees nothing, and
         # cannot tell how far the darkness reaches — the whole map goes black.
         self._blind: bool = False
+        # Cached fog overlay of the minimap and what it was built from
+        self._minimap_fog_key: tuple | None = None
+        self._minimap_fog_surface = None
         # Transient status line: (text, time.monotonic() when it expires)
         self._flash: tuple | None = None
         self._chat_unread: bool = False  # unread message arrived while chat closed
@@ -707,6 +710,10 @@ class MapManager:
     # Darkness as a player without True Sight sees it: solid, and not quite
     # the pure black of unexplored fog.
     _DARKNESS_SOLID = (10, 4, 18)
+    # Fog over tiles a player has seen but does not see now (0 = none, 255 =
+    # black): almost black, yet remembered walls still tell apart from floor.
+    # Tune by eye; the minimap uses the same value.
+    _MEMORY_FOG_ALPHA = 190
 
     def _aoe_picker_colors(self) -> tuple:
         """What the AoE picker offers: the plain colours for everyone, and
@@ -1930,7 +1937,7 @@ class MapManager:
         signature = (
             id(self.map_data),
             tuple(los_origin),
-            self.server.sight_radius_for(token),
+            self.server.unaided_sight_for(token),
             tuple(sorted(self.server.door_states.items())),
             tuple(sorted(self.server.iron_door_states.items())),
             tuple(sorted(self.server.secret_door_states.items())),
@@ -1953,7 +1960,7 @@ class MapManager:
             los, dark_seen = compute_vision(
                 self.map_data,
                 los_origin,
-                self.server.sight_radius_for(token),
+                self.server.unaided_sight_for(token),
                 self.server.light_sources,
                 self._player_door_states,
                 self._player_iron_door_states,
@@ -2000,7 +2007,7 @@ class MapManager:
         """
         Overlay fog of war on the map.
         Unexplored tiles → solid black.
-        Explored but not currently visible → dark semi-transparent overlay.
+        Explored but not currently visible → almost black (_MEMORY_FOG_ALPHA).
         Currently visible → no overlay (clear).
         """
         if not self.map_data:
@@ -2016,7 +2023,7 @@ class MapManager:
         )
 
         BLACK = (0, 0, 0, 255)
-        MEMORY = (0, 0, 0, 70)
+        MEMORY = (0, 0, 0, self._MEMORY_FOG_ALPHA)
 
         for row in range(row0, row1):
             for col in range(col0, col1):
@@ -2382,23 +2389,42 @@ class MapManager:
                 f"[Map] Minimap click at ({mx},{my}) -> recentered to frac ({frac_x:.2f},{frac_y:.2f})"
             )
 
+    def _minimap_fog(self, size) -> "pygame.Surface":
+        """The fog overlay for the minimap, one pixel per tile scaled to
+        *size*.  Rebuilt only when what the player sees or remembers changes."""
+        key = (
+            id(self.map_data),
+            self._los_signature,
+            len(self._explored_tiles),
+            len(self._current_los),
+            size,
+        )
+        if key != self._minimap_fog_key:
+            rows = len(self.map_data)
+            cols = len(self.map_data[0])
+            fog_px = pygame.Surface((cols, rows), pygame.SRCALPHA)
+            fog_px.fill((0, 0, 0, 255))
+            for tiles, alpha in (
+                (self._explored_tiles, self._MEMORY_FOG_ALPHA),
+                (self._current_los, 0),
+            ):
+                for c, r in list(tiles):
+                    if 0 <= r < rows and 0 <= c < cols:
+                        fog_px.set_at((c, r), (0, 0, 0, alpha))
+            self._minimap_fog_surface = pygame.transform.scale(fog_px, size)
+            self._minimap_fog_key = key
+        return self._minimap_fog_surface
+
     def draw_minimap(self, screen):
         rect = self._minimap_rect()
         if rect is None:
             return
         screen.blit(self._minimap_surface, rect.topleft)
 
-        # In player mode, black out unexplored tiles
+        # In player mode the minimap follows the map: clear where the player
+        # sees now, almost black where it only remembers, black elsewhere.
         if self._player_name and self.map_data:
-            rows = len(self.map_data)
-            cols = len(self.map_data[0])
-            fog_px = pygame.Surface((cols, rows), pygame.SRCALPHA)
-            fog_px.fill((0, 0, 0, 255))
-            for c, r in self._explored_tiles:
-                if 0 <= r < rows and 0 <= c < cols:
-                    fog_px.set_at((c, r), (0, 0, 0, 0))
-            fog_surf = pygame.transform.scale(fog_px, (rect.width, rect.height))
-            screen.blit(fog_surf, rect.topleft)
+            screen.blit(self._minimap_fog(rect.size), rect.topleft)
             if self._blind:
                 pygame.draw.rect(screen, self._DARKNESS_SOLID, rect)
 

@@ -286,6 +286,9 @@ class Tracker:
                 self._connected_players[name][lock_type] = event["locked"]
                 self._refresh_players_table()
 
+        elif action == "map_lit_changed":
+            self.window["-MAP_LIT-"].update(bool(event.get("lit", False)))
+
         elif action == "visibility_radius_changed":
             self._default_sight_in_flight = max(0, self._default_sight_in_flight - 1)
             self._sync_default_sight_ui(default_slider=False)
@@ -334,6 +337,7 @@ class Tracker:
         self._map_path = map_path
         self._map_visible = map_visible
         has_map = bool(map_path)
+        self.window["-MAP_LIT-"].update(self.server.map_lit)
         self.window["Toggle Map"].update(disabled=not has_map)
         if has_map:
             self.window["Toggle Map"].update(
@@ -627,6 +631,16 @@ class Tracker:
                 sg.Text("Map:", font=table_font),
                 sg.Button("Load Map", key="Load Map"),
                 sg.Button("Show Map", key="Toggle Map", disabled=True),
+                sg.Checkbox(
+                    "Lit",
+                    key="-MAP_LIT-",
+                    default=False,
+                    enable_events=True,
+                    font=table_font,
+                    tooltip="Unticked (the default): a dark map, characters see "
+                    "only what a light falls on.\nTicked: daylight, they see "
+                    "everything within their sight radius.",
+                ),
                 sg.Text("  Chat:", font=table_font),
                 sg.Button("Close Chat", key="Toggle Chat"),
                 sg.Text("", key="-CHAT_NOTIFY-", font=table_font, text_color="orange"),
@@ -1099,6 +1113,9 @@ class Tracker:
             self._submit(
                 {"action": "set_map_visible", "visible": not self._map_visible}
             )
+
+        elif event == "-MAP_LIT-":
+            self._submit({"action": "set_map_lit", "lit": bool(values["-MAP_LIT-"])})
 
         elif event == "-SIGHT_RADIUS-":
             self._default_sight_in_flight += 1

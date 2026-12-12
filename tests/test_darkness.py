@@ -121,6 +121,7 @@ def server(tmp_path):
     map_file = tmp_path / "map.txt"
     map_file.write_text("1" * 12 + "\n")
     srv.process_intent({"action": "load_map", "path": str(map_file)})
+    srv.map_lit = True  # daylight, so that only the Darkness limits sight
     srv.process_intent(
         {
             "action": "add_combatant",
@@ -216,6 +217,7 @@ def test_player_mirror_applies_an_aoe_update():
 
 def player_map(pos, conditions=(), hidden=False, color=DARKNESS):
     mirror = GameServer(snapshot_interval=0)
+    mirror.map_lit = True  # daylight, so that only the Darkness limits sight
     mirror.combatants.append(
         Combatant("Alice", 10, pos=list(pos), is_pc=True, conditions=list(conditions))
     )

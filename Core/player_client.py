@@ -184,6 +184,7 @@ class PlayerClient:
         self.server.player_move_locks = dict(state.get("player_move_locks", {}))
         self.server.map_path = state.get("map_path")
         self.server.map_visible = state.get("map_visible", False)
+        self.server.map_lit = state.get("map_lit", False)
         self.server.tile_highlights = list(state.get("tile_highlights", []))
         self.server.map_objects = list(state.get("map_objects", []))
         self.server.light_sources = list(state.get("light_sources", []))
@@ -291,6 +292,9 @@ class PlayerClient:
             self.server.aoe_areas = [
                 a for a in self.server.aoe_areas if a["id"] != aoe_id
             ]
+
+        elif action == "map_lit_changed":
+            self.server.map_lit = bool(event.get("lit", False))
 
         elif action == "map_visibility_changed":
             self.server.map_visible = event.get("visible", False)
