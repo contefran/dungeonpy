@@ -402,6 +402,7 @@ class MapManager:
         """Draw map objects (furniture) — after draw_map(), before fog and tokens."""
         if not self.server.map_objects:
             return
+        col0, col1, row0, row1 = self._visible_tiles(screen)
         for obj in self.server.map_objects:
             pos = obj.get("pos")
             icon_file = obj.get("icon")
@@ -411,6 +412,13 @@ class MapManager:
             if pos is None:
                 continue
             col, row = pos
+            if (
+                col + width <= col0
+                or col >= col1
+                or row + height <= row0
+                or row >= row1
+            ):
+                continue  # off screen
             px_w = width * self.tile_size
             px_h = height * self.tile_size
             x = col * self.tile_size + self.offset_x
@@ -911,9 +919,8 @@ class MapManager:
         if not self.server.light_sources or not self.map_data:
             return
         ts = self.tile_size
-        rows = len(self.map_data)
-        cols = len(self.map_data[0])
         tile_surf = pygame.Surface((ts, ts), pygame.SRCALPHA)
+        col0, col1, row0, row1 = self._visible_tiles(screen)
         for ls in self.server.light_sources:
             pos = ls.get("pos")
             radius = ls.get("radius", 4)
@@ -922,6 +929,13 @@ class MapManager:
             if pos is None:
                 continue
             lc, lr = pos
+            if (
+                lc + radius < col0
+                or lc - radius >= col1
+                or lr + radius < row0
+                or lr - radius >= row1
+            ):
+                continue  # nothing this light reaches is on screen
             rgb = self._LIGHT_COLORS.get(color, (255, 180, 60))
             is_dark = color == "black"
             lit_tiles = compute_los(
@@ -933,8 +947,8 @@ class MapManager:
                 self.server.secret_door_states,
             )
             for tc, tr in lit_tiles:
-                # Skip non-floor tiles (walls, voids)
-                if not (0 <= tr < rows and 0 <= tc < cols):
+                # Skip tiles off screen and non-floor tiles (walls, voids)
+                if not (row0 <= tr < row1 and col0 <= tc < col1):
                     continue
                 tile_type = self.map_data[tr][tc]
                 if tile_type in (0, 2):  # void, wall
@@ -1940,6 +1954,21 @@ class MapManager:
         # rendering smooth without waiting for the server round-trip)
         self._explored_tiles.update(self._current_los)
 
+    def _visible_tiles(self, screen) -> tuple:
+        """Tiles that are at least partly inside the map area of the window,
+        as half-open ranges ``(col0, col1, row0, row1)``.  Everything drawn per
+        tile is limited to these: the rest of the map is off-screen."""
+        if not self.map_data:
+            return 0, 0, 0, 0
+        ts = self.tile_size
+        view_w = screen.get_width() - TOOLBAR_WIDTH
+        view_h = screen.get_height()
+        col0 = max(0, -self.offset_x // ts)
+        row0 = max(0, -self.offset_y // ts)
+        col1 = min(len(self.map_data[0]), (view_w - self.offset_x + ts - 1) // ts)
+        row1 = min(len(self.map_data), (view_h - self.offset_y + ts - 1) // ts)
+        return col0, max(col0, col1), row0, max(row0, row1)
+
     def _draw_fog(self, screen):
         """
         Overlay fog of war on the map.
@@ -1949,22 +1978,23 @@ class MapManager:
         """
         if not self.map_data:
             return
-        rows = len(self.map_data)
-        cols = len(self.map_data[0]) if rows else 0
+        col0, col1, row0, row1 = self._visible_tiles(screen)
+        if col0 == col1 or row0 == row1:
+            return
         ts = self.tile_size
 
-        # Build a surface that covers the entire map area
-        map_w = cols * ts
-        map_h = rows * ts
-        fog = pygame.Surface((map_w, map_h), pygame.SRCALPHA)
+        # A surface covering only the tiles on screen, not the whole map
+        fog = pygame.Surface(
+            ((col1 - col0) * ts, (row1 - row0) * ts), pygame.SRCALPHA
+        )
 
         BLACK = (0, 0, 0, 255)
         MEMORY = (0, 0, 0, 70)
 
-        for row in range(rows):
-            for col in range(cols):
-                x = col * ts
-                y = row * ts
+        for row in range(row0, row1):
+            for col in range(col0, col1):
+                x = (col - col0) * ts
+                y = (row - row0) * ts
                 tile = (col, row)
                 if tile in self._current_los:
                     pass  # fully visible — no overlay
@@ -1973,7 +2003,7 @@ class MapManager:
                 else:
                     pygame.draw.rect(fog, BLACK, (x, y, ts, ts))
 
-        screen.blit(fog, (self.offset_x, self.offset_y))
+        screen.blit(fog, (col0 * ts + self.offset_x, row0 * ts + self.offset_y))
 
     def _draw_highlights(self, screen):
         """Draw flickering square border glows for all active tile highlights."""
@@ -2018,8 +2048,9 @@ class MapManager:
             if self._player_name
             else self.server.iron_door_states
         )
-        for row in range(len(self.map_data)):
-            for col in range(len(self.map_data[0])):
+        col0, col1, row0, row1 = self._visible_tiles(screen)
+        for row in range(row0, row1):
+            for col in range(col0, col1):
                 x = col * self.tile_size + self.offset_x
                 y = row * self.tile_size + self.offset_y
                 tile = self.map_data[row][col]
@@ -2066,29 +2097,25 @@ class MapManager:
     def draw_grid(self, screen):
         if not self.map_data:
             return
-        rows = len(self.map_data)
-        cols = len(self.map_data[0])
+        col0, col1, row0, row1 = self._visible_tiles(screen)
+        if col0 == col1 or row0 == row1:
+            return
         sw, sh = screen.get_size()
         grid_surf = pygame.Surface((sw, sh), pygame.SRCALPHA)
         grid_color = (200, 200, 200, 50)  # white-ish, very transparent
+        # Only the lines on screen, each spanning only the tiles on screen
+        left = col0 * self.tile_size + self.offset_x
+        right = col1 * self.tile_size + self.offset_x
+        top = row0 * self.tile_size + self.offset_y
+        bottom = row1 * self.tile_size + self.offset_y
 
-        for col in range(cols + 1):
+        for col in range(col0, col1 + 1):
             x = col * self.tile_size + self.offset_x
-            pygame.draw.line(
-                grid_surf,
-                grid_color,
-                (x, self.offset_y),
-                (x, rows * self.tile_size + self.offset_y),
-            )
+            pygame.draw.line(grid_surf, grid_color, (x, top), (x, bottom))
 
-        for row in range(rows + 1):
+        for row in range(row0, row1 + 1):
             y = row * self.tile_size + self.offset_y
-            pygame.draw.line(
-                grid_surf,
-                grid_color,
-                (self.offset_x, y),
-                (cols * self.tile_size + self.offset_x, y),
-            )
+            pygame.draw.line(grid_surf, grid_color, (left, y), (right, y))
 
         screen.blit(grid_surf, (0, 0))
 
