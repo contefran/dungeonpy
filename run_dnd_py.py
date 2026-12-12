@@ -33,7 +33,7 @@ def _load_fonts(dir_path: str):
             ctypes.windll.gdi32.AddFontResourceExW(path, _FR_PRIVATE, 0)
 
 
-from Core.game import Game  # noqa: E402
+from Core.game import DEFAULT_SAVE_FILE, Game  # noqa: E402
 
 # When frozen by PyInstaller, default the asset directory to wherever the
 # executable lives so Assets/, Maps/ etc. are found next to the binary.
@@ -288,6 +288,10 @@ def _run_launcher() -> argparse.Namespace | None:
     sg.theme("DarkGrey13")
 
     savegames_dir = os.path.join(_DEFAULT_DIR, "Savegames")
+    # The example save is offered as the file to load, if it is there.
+    default_save = os.path.abspath(os.path.join(_DEFAULT_DIR, DEFAULT_SAVE_FILE))
+    if not os.path.isfile(default_save):
+        default_save = ""
 
     dm_fields = [
         [
@@ -313,11 +317,15 @@ def _run_launcher() -> argparse.Namespace | None:
                 [
                     [
                         sg.Input(
-                            "",
+                            default_save,
                             key="-LOAD_PATH-",
                             size=(22, 1),
                             disabled=True,
-                            disabled_readonly_background_color=None,
+                            # Read-only, but coloured like any other input: tk's
+                            # own read-only background is a light grey on which
+                            # this theme's light text cannot be read.
+                            disabled_readonly_background_color=sg.theme_input_background_color(),
+                            disabled_readonly_text_color=sg.theme_input_text_color(),
                         ),
                         sg.Button("Browse", key="-BROWSE-", size=(6, 1)),
                     ],
@@ -398,6 +406,12 @@ def _run_launcher() -> argparse.Namespace | None:
 
     window = sg.Window("DungeonPy", layout, margins=(28, 20), finalize=True)
 
+    def _show_path_end(window):
+        """Scroll the load-path field to its end: the file name is what
+        matters, and the field is too narrow for a whole path."""
+        window.refresh()  # the field must be laid out before it can scroll
+        window["-LOAD_PATH-"].Widget.xview_moveto(1)
+
     while True:
         event, values = window.read()
 
@@ -418,6 +432,7 @@ def _run_launcher() -> argparse.Namespace | None:
 
         elif event == "-LOAD_GAME-":
             window["-LOAD_ROW-"].update(visible=True)
+            _show_path_end(window)
 
         elif event == "-BROWSE-":
             path = sg.popup_get_file(
@@ -430,6 +445,7 @@ def _run_launcher() -> argparse.Namespace | None:
             )
             if path:
                 window["-LOAD_PATH-"].update(path)
+                _show_path_end(window)
 
         elif event == "Launch":
             if values["-MODE_PLAYER-"]:
