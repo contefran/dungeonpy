@@ -23,6 +23,7 @@ from Core.combatant import (
     SIGHT_RADIUS_MAX,
     SIGHT_RADIUS_MIN,
     normalize_sight_radius,
+    normalize_temp_hp,
 )
 from Core.protocol import validate_intent, make_event, make_snapshot, make_error
 from Core.los import compute_los, extend_with_lights
@@ -358,6 +359,13 @@ class GameServer:
     # ------------------------------------------------------------------
 
     def _apply_damage(self, combatant: Combatant, amount: int):
+        # Temporary hit points go first; only what gets through reaches HP.
+        absorbed = min(combatant.temp_hp, max(0, amount))
+        if absorbed:
+            combatant.temp_hp -= absorbed
+            amount -= absorbed
+            if amount == 0:
+                return
         current = combatant.hp if combatant.hp is not None else 0
         combatant.hp = max(0, current - amount)
         if combatant.hp == 0 and "Unconscious" not in combatant.conditions:
@@ -825,6 +833,7 @@ class GameServer:
             data.update(
                 name=self._copy_name(source.name),
                 hp=source.hp if source.max_hp is None else source.max_hp,
+                temp_hp=0,
                 conditions=[],
                 condition_timers={},
                 pos=None,
@@ -849,6 +858,8 @@ class GameServer:
                 for key, value in fields.items():
                     if key == "sight_radius":
                         value = normalize_sight_radius(value)
+                    elif key == "temp_hp":
+                        value = normalize_temp_hp(value)
                     if hasattr(c, key):
                         setattr(c, key, value)
                 if "Dead" in c.conditions:

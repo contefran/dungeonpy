@@ -326,6 +326,7 @@ They enter this in the **DM address** field of the Player connection dialog. For
 | Duplicate a combatant | Select the row → **Duplicate** — adds a fresh copy ("Goblin" → "Goblin 2") with the same stats and icon, at full HP, without conditions, waiting to be placed on the map |
 | Delete a combatant | Select the row → **Delete Selected** |
 | Wound / Heal | Select row → enter value → **Wound** or **Heal** |
+| Give temporary hit points | Select row → type the amount in **Temp** → **Apply Stats**. Shown in the table as `12 (+5)`. Damage takes them first; healing never restores them. Clear the field to remove them |
 | Apply a condition | Select row → tick the condition checkbox → optionally set a duration in rounds → **Apply Stats** |
 | Set the sight radius for everyone | **Default sight radius** slider (below the map buttons) |
 | Give a character its own sight radius | Select row → untick **Default** next to **Sight radius** → move the slider (applies immediately; tick **Default** to go back) |

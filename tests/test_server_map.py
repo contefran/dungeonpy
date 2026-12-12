@@ -546,6 +546,19 @@ def test_save_load_preserves_sight_radius(server, tmp_path):
     assert by_name == {"Alice": 7, "Bob": None}
 
 
+def test_save_load_preserves_temp_hp(server, tmp_path):
+    add(server, "Alice", 10, is_pc=True)
+    add(server, "Bob", 9, is_pc=True)
+    server.process_intent(
+        {"action": "update_combatant", "name": "Alice", "fields": {"temp_hp": 6}}
+    )
+    path = str(tmp_path / "save.json")
+    server.save_to_file(path)
+    s2 = GameServer(snapshot_interval=0)
+    s2.load_from_file(path)
+    assert {c.name: c.temp_hp for c in s2.combatants} == {"Alice": 6, "Bob": 0}
+
+
 # ---------------------------------------------------------------------------
 # Recenter
 # ---------------------------------------------------------------------------

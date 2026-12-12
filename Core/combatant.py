@@ -27,6 +27,16 @@ def _migrate_timers(raw: dict) -> dict:
     return {k: v if isinstance(v, list) else [v, 999] for k, v in raw.items()}
 
 
+def normalize_temp_hp(value) -> int:
+    """Temporary hit points as a whole number ≥ 0; None (or junk) means none."""
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
+
+
 class Combatant:
     """A single participant in the combat encounter.
 
@@ -35,6 +45,8 @@ class Combatant:
         initiative: Roll result; combatants are sorted highest-first.
         hp: Current hit points, or None if HP is not being tracked.
         max_hp: Maximum hit points, or None if not set.
+        temp_hp: Temporary hit points (0 = none).  Damage takes these first;
+            healing never restores them.
         conditions: List of active condition names (e.g. ``["Poisoned", "Prone"]``).
         condition_timers: Maps condition name to ``[expiry_round, expiry_initiative]``.
         pos: ``[col, row]`` top-left tile on the map, or None if not yet placed.
@@ -62,11 +74,13 @@ class Combatant:
         color=None,
         portrait_source=None,
         sight_radius=None,
+        temp_hp=0,
     ):
         self.name = name
         self.initiative = initiative
         self.hp = hp  # int or None
         self.max_hp = max_hp  # int or None
+        self.temp_hp = normalize_temp_hp(temp_hp)  # int ≥ 0
         self.conditions = conditions or []
         self.condition_timers = condition_timers or {}  # {condition_name: expiry_turn}
         self.pos = pos  # [x, y] or None — top-left corner of the size×size footprint
@@ -87,6 +101,7 @@ class Combatant:
             "initiative": self.initiative,
             "hp": self.hp,
             "max_hp": self.max_hp,
+            "temp_hp": self.temp_hp,
             "conditions": self.conditions,
             "condition_timers": self.condition_timers,
             "pos": self.pos,
@@ -117,6 +132,7 @@ class Combatant:
             color=data.get("color"),
             portrait_source=data.get("portrait_source"),
             sight_radius=data.get("sight_radius"),
+            temp_hp=data.get("temp_hp", 0),
         )
 
     def is_down(self) -> bool:

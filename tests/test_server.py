@@ -825,3 +825,85 @@ def test_duplicate_can_be_undone(server):
     events = server.process_intent({"action": "undo"})
     assert [c.name for c in server.combatants] == ["Goblin"]
     assert events[-1]["label"] == "duplicate Goblin"
+
+
+# --- temporary hit points ---
+
+
+def add_with_temp(server, name, hp, temp_hp, max_hp=None):
+    server.process_intent(
+        {
+            "action": "add_combatant",
+            "combatant": {
+                "name": name,
+                "initiative": 10,
+                "hp": hp,
+                "max_hp": max_hp,
+                "temp_hp": temp_hp,
+            },
+        }
+    )
+    return server.combatants[-1]
+
+
+def damage(server, name, amount):
+    return server.process_intent(
+        {"action": "apply_damage", "name": name, "amount": amount}
+    )
+
+
+def test_damage_is_taken_from_temp_hp_first(server):
+    c = add_with_temp(server, "A", hp=20, temp_hp=5)
+    damage(server, "A", 3)
+    assert (c.hp, c.temp_hp) == (20, 2)
+
+
+def test_damage_beyond_temp_hp_reaches_hp(server):
+    c = add_with_temp(server, "A", hp=20, temp_hp=5)
+    events = damage(server, "A", 8)
+    assert (c.hp, c.temp_hp) == (17, 0)
+    assert events[0]["combatant"]["temp_hp"] == 0
+
+
+def test_temp_hp_can_save_from_dropping(server):
+    c = add_with_temp(server, "A", hp=1, temp_hp=5)
+    damage(server, "A", 5)
+    assert (c.hp, c.temp_hp) == (1, 0)
+    assert "Unconscious" not in c.conditions
+
+
+def test_fully_absorbed_damage_leaves_untracked_hp_alone(server):
+    c = add_with_temp(server, "A", hp=None, temp_hp=5)
+    damage(server, "A", 4)
+    assert (c.hp, c.temp_hp) == (None, 1)
+    assert c.conditions == []
+
+
+def test_healing_does_not_restore_temp_hp(server):
+    c = add_with_temp(server, "A", hp=10, temp_hp=5, max_hp=20)
+    damage(server, "A", 8)  # temp gone, hp 7
+    server.process_intent({"action": "apply_heal", "name": "A", "amount": 50})
+    assert (c.hp, c.temp_hp) == (20, 0)
+
+
+def test_update_combatant_sets_and_clamps_temp_hp(server):
+    add(server, "A", 10)
+    for given, stored in ((6, 6), (-2, 0), ("x", 0), (None, 0)):
+        server.process_intent(
+            {"action": "update_combatant", "name": "A", "fields": {"temp_hp": given}}
+        )
+        assert server.combatants[0].temp_hp == stored
+
+
+def test_duplicate_does_not_copy_temp_hp(server):
+    add_with_temp(server, "Goblin", hp=7, temp_hp=5)
+    duplicate(server, "Goblin")
+    assert [c.temp_hp for c in server.combatants] == [5, 0]
+
+
+def test_undo_gives_temp_hp_back(server):
+    c = add_with_temp(server, "A", hp=20, temp_hp=5)
+    damage(server, "A", 8)
+    server.process_intent({"action": "undo"})
+    c = server.combatants[0]
+    assert (c.hp, c.temp_hp) == (20, 5)
