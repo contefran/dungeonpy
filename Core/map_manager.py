@@ -5,7 +5,7 @@ from Core.log_utils import log_msg
 from Core.aoe import AOE_COLOR_NAMES, DARKNESS, aoe_tiles as _aoe_tiles, darkness_zones
 from Core.aoe import darkness_signature, is_active_darkness
 from Core.combatant import TRUE_SIGHT
-from Core.los import compute_los, compute_vision, _opacity as _los_opacity
+from Core.los import compute_los, compute_vision
 from Core.dice_mat import DiceMat, draw_toolbar_icon as _draw_dice_icon
 from Core.ruler import draw_measurement, grid_distance_feet
 import math
@@ -211,9 +211,6 @@ class MapManager:
         # Light level of each tile in sight (1.0 and above = fully lit), from
         # compute_vision; decides the shadow drawn on it.
         self._light_levels: dict = {}
-        # Fog alpha of the remembered tiles in the fade at the edge of view
-        # (see _EDGE_FADE_TILES); any other remembered tile gets the full fog.
-        self._edge_fade: dict = {}
         # Cached fog overlay of the minimap and what it was built from
         self._minimap_fog_key: tuple | None = None
         self._minimap_fog_surface = None
@@ -726,12 +723,6 @@ class MapManager:
     # dark as a remembered one.  Tune by eye: higher = a shorter shadow at the
     # rim, lower = darker rooms.  (Several lights add up: see _shadow_share.)
     _BASELINE_SHARE = 0.5
-    # Fade at the edge of view.  Remembered tiles this close to a tile in
-    # sight are drawn in between "seen" and "remembered" instead of cutting
-    # straight to the remembered darkness (0 = a hard edge, as before).
-    # Drawing only: those tiles are still not seen, and tokens on them stay
-    # hidden.  It never reaches a tile the player has not explored.
-    _EDGE_FADE_TILES = 2
 
     def _aoe_picker_colors(self) -> tuple:
         """What the AoE picker offers: the plain colours for everyone, and
@@ -1925,7 +1916,6 @@ class MapManager:
         self._apply_forgotten_tiles()
         if not self.map_data or not self._player_name:
             self._current_los = set()
-            self._edge_fade = {}
             self._dark_shown = set()
             self._blind = False
             self._los_signature = None
@@ -1940,7 +1930,6 @@ class MapManager:
         )
         if not token:
             self._current_los = set()
-            self._edge_fade = {}
             self._dark_shown = set()
             self._blind = False
             self._los_signature = None
@@ -2009,7 +1998,6 @@ class MapManager:
         # Accumulate into local explored set (server is authoritative but this keeps
         # rendering smooth without waiting for the server round-trip)
         self._explored_tiles.update(self._current_los)
-        self._edge_fade = self._compute_edge_fade()
         self._los_signature = signature
 
     def _visible_tiles(self, screen) -> tuple:
@@ -2042,53 +2030,6 @@ class MapManager:
         t = (free - max(0.0, level)) / free
         return t * t * (3 - 2 * t)
 
-    def _compute_edge_fade(self) -> dict:
-        """Fog alpha for the remembered tiles just past the edge of view.
-
-        Spreads out from the floor tiles in sight, one step at a time, over
-        explored tiles that are not in sight: step k of _EDGE_FADE_TILES is
-        drawn k/(n+1) of the way from the shadow of the seen tile it came
-        from to the remembered darkness.  It does not pass through walls or
-        shut doors (as the player last saw them), so it never brightens the
-        far side of one, and it never touches an unexplored tile.
-        """
-        steps = self._EDGE_FADE_TILES
-        if steps <= 0 or not self.map_data or not self._current_los:
-            return {}
-        is_opaque = _los_opacity(
-            self.map_data,
-            self._player_door_states,
-            self._player_iron_door_states,
-            self._player_secret_door_states,
-        )
-        memory = self._MEMORY_FOG_ALPHA
-        around = [(dc, dr) for dc in (-1, 0, 1) for dr in (-1, 0, 1) if dc or dr]
-        # tile -> shadow alpha of the seen tile the fade started from
-        frontier = {
-            tile: self._shadow_alpha(tile)
-            for tile in self._current_los
-            if not is_opaque(*tile)
-        }
-        fade = {}
-        for step in range(1, steps + 1):
-            reached = {}
-            for (col, row), start in frontier.items():
-                for dc, dr in around:
-                    tile = (col + dc, row + dr)
-                    if (
-                        tile in self._current_los
-                        or tile in fade
-                        or tile not in self._explored_tiles
-                    ):
-                        continue
-                    if start < reached.get(tile, memory + 1):
-                        reached[tile] = start  # from the best-lit neighbour
-            for tile, start in reached.items():
-                fade[tile] = int(start + (memory - start) * step / (steps + 1))
-            # only floor carries the fade further
-            frontier = {t: s for t, s in reached.items() if not is_opaque(*t)}
-        return fade
-
     def _shadow_alpha(self, tile) -> int:
         """Fog alpha for a tile in sight: its shadow (0 = none)."""
         level = self._light_levels.get(tile, 1.0)
@@ -2098,8 +2039,7 @@ class MapManager:
         """
         Overlay fog of war on the map.
         Unexplored tiles → solid black.
-        Explored but not currently visible → almost black (_MEMORY_FOG_ALPHA),
-        fading in over the tiles next to the view (_EDGE_FADE_TILES).
+        Explored but not currently visible → almost black (_MEMORY_FOG_ALPHA).
         Currently visible → clear near a light, shadowed towards the edge of
         its radius, as dark as memory at the edge (_shadow_share).
         """
@@ -2128,11 +2068,7 @@ class MapManager:
                     if shadow:
                         pygame.draw.rect(fog, (0, 0, 0, shadow), (x, y, ts, ts))
                 elif tile in self._explored_tiles:
-                    faded = self._edge_fade.get(tile)  # just past the edge of view
-                    if faded is None:
-                        pygame.draw.rect(fog, MEMORY, (x, y, ts, ts))
-                    elif faded:
-                        pygame.draw.rect(fog, (0, 0, 0, faded), (x, y, ts, ts))
+                    pygame.draw.rect(fog, MEMORY, (x, y, ts, ts))
                 else:
                     pygame.draw.rect(fog, BLACK, (x, y, ts, ts))
 
@@ -2505,8 +2441,7 @@ class MapManager:
             fog_px.fill((0, 0, 0, 255))
             for c, r in list(self._explored_tiles):
                 if 0 <= r < rows and 0 <= c < cols:
-                    alpha = self._edge_fade.get((c, r), self._MEMORY_FOG_ALPHA)
-                    fog_px.set_at((c, r), (0, 0, 0, alpha))
+                    fog_px.set_at((c, r), (0, 0, 0, self._MEMORY_FOG_ALPHA))
             for c, r in list(self._current_los):
                 if 0 <= r < rows and 0 <= c < cols:
                     fog_px.set_at((c, r), (0, 0, 0, self._shadow_alpha((c, r))))

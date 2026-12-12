@@ -41,6 +41,8 @@ LIGHT_SPILL_SHARE = 0.5
 _AROUND = tuple(
     (dc, dr) for dc in (-1, 0, 1) for dr in (-1, 0, 1) if (dc, dr) != (0, 0)
 )
+# The same eight, the four that share an edge first.
+_AROUND_EDGES_FIRST = tuple(sorted(_AROUND, key=lambda d: abs(d[0]) + abs(d[1])))
 
 
 def compute_los(
@@ -259,16 +261,29 @@ def extend_with_lights(
         # It is seen only from that side: when a tile beside it is lit by
         # this same light and in the viewer's sight.  Otherwise a wall lit
         # from the next room would glow in a dark one.
+        # Its light level is not its own (the far face of the same wall may
+        # be much better lit) but that of the lit floor in front of it on the
+        # viewer's side: a tile sharing an edge with it if there is one (a
+        # corner has only diagonal ones), and of those the nearest the viewer.
         for tc, tr in lit_walls:
             if levels is None and (tc, tr) in visible:
                 continue
-            for dc, dr in _AROUND:
+            face = None  # (diagonal?, distance² to the viewer, level)
+            for dc, dr in _AROUND_EDGES_FIRST:
                 beside = (tc + dc, tr + dr)
                 if beside in lit and beside in visible and not is_opaque(*beside):
-                    visible.add((tc, tr))
-                    if levels is not None:
-                        levels[(tc, tr)] = levels.get((tc, tr), 0.0) + level_of[(tc, tr)]
-                    break
+                    rank = (
+                        bool(dc and dr),
+                        (beside[0] - ox) ** 2 + (beside[1] - oy) ** 2,
+                    )
+                    if face is None or rank < face[:2]:
+                        face = (*rank, level_of[beside])
+                    if levels is None:
+                        break
+            if face is not None:
+                visible.add((tc, tr))
+                if levels is not None:
+                    levels[(tc, tr)] = levels.get((tc, tr), 0.0) + face[2]
     return visible
 
 
