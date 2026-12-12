@@ -2,7 +2,11 @@ import pygame
 import os
 import struct
 from Core.log_utils import log_msg
-from Core.los import compute_los, extend_with_lights, _clear_line as _los_clear_line
+from Core.aoe import AOE_COLOR_NAMES, DARKNESS, MAGICAL_LIGHT, ZONE_LABELS
+from Core.aoe import aoe_tiles as _aoe_tiles, is_active_darkness
+from Core.aoe import is_active_magical_light, sight_zones, zone_signature
+from Core.combatant import TRUE_SIGHT
+from Core.los import compute_los, compute_vision
 from Core.dice_mat import DiceMat, draw_toolbar_icon as _draw_dice_icon
 from Core.ruler import draw_measurement, grid_distance_feet
 import math
@@ -39,90 +43,7 @@ def _resolve_color(color: str, default: tuple = DM_COLOR) -> tuple:
             return default
     return _ALL_COLORS.get(color, default)
 
-TOOLBAR_WIDTH = 60  # pixel width of the right-side tool panel
-
-
-def _aoe_tiles(
-    aoe: dict,
-    grid_rows: int,
-    grid_cols: int,
-    map_data=None,
-    door_states=None,
-    iron_door_states=None,
-    secret_door_states=None,
-) -> set:
-    """Return floor tiles covered by *aoe*, respecting LOS from the anchor.
-    Walls and void tiles are never included; closed doors block the effect."""
-    ac, ar = aoe["anchor"]
-    size = aoe["size"]
-    shape = aoe["shape"]
-    angle = aoe.get("angle", 0)
-    half_ap = aoe.get("aperture", 53) / 2
-
-    # Integer anchor tile used as LOS origin
-    origin_c, origin_r = int(ac), int(ar)
-
-    ds = door_states or {}
-    ids = iron_door_states or {}
-    sds = secret_door_states or {}
-
-    def _is_opaque(c, r):
-        if map_data is None:
-            return False
-        if not (0 <= r < grid_rows and 0 <= c < grid_cols):
-            return True
-        t = map_data[r][c]
-        if t in (1, 6, 16):
-            return False  # floor, trap, grass — transparent
-        if t == 0:
-            return True  # void
-        if t == 2:
-            return True  # wall
-        if t == 3:
-            return ds.get((r, c), "closed") != "open"
-        if t == 4:
-            return ids.get((r, c), "closed") != "open"
-        if t == 5:
-            return sds.get((r, c), "closed") != "open"
-        return False
-
-    tiles = set()
-    for r in range(grid_rows):
-        for c in range(grid_cols):
-            # Only floor-like tiles are affected
-            if map_data is not None and map_data[r][c] not in (1, 6, 16):
-                continue
-            dc = c - ac + 0.5  # vector from anchor to tile centre
-            dr = r - ar + 0.5
-            dist = math.sqrt(dc * dc + dr * dr)
-
-            # Geometric shape test
-            in_shape = False
-            if shape == "sphere":
-                in_shape = dist <= size + 0.5
-            elif shape == "cone":
-                if dist <= size + 0.5:
-                    ta = math.degrees(math.atan2(dr, dc))
-                    diff = (ta - angle + 180) % 360 - 180
-                    in_shape = abs(diff) <= half_ap
-            elif shape == "line":
-                dx_ = math.cos(math.radians(angle))
-                dy_ = math.sin(math.radians(angle))
-                proj = dc * dx_ + dr * dy_
-                perp = abs(dc * (-dy_) + dr * dx_)
-                in_shape = 0 <= proj <= size + 0.5 and perp <= 0.5
-
-            if not in_shape:
-                continue
-
-            # LOS test: effect can only reach tiles with an unobstructed path
-            if map_data is not None and not _los_clear_line(
-                origin_c, origin_r, c, r, _is_opaque
-            ):
-                continue
-
-            tiles.add((c, r))
-    return tiles
+TOOLBAR_WIDTH = 112  # pixel width of the right-side tool panel (two columns)
 
 
 def _aoe_remove_rect(aoe: dict, ts: int, ox: int, oy: int) -> "pygame.Rect":
@@ -275,6 +196,29 @@ class MapManager:
         # Tile sets to drop from the fog memory after an undo.  Filled by the
         # event thread, emptied by the render thread in _update_los().
         self._pending_forget: list = []
+        # What the current LOS set was computed from; None = compute it again.
+        self._los_signature: tuple | None = None
+        # Darkness zones in effect: tile set per zone, their union, and what
+        # they were computed from (see _darkness_now()).
+        self._darkness_key: tuple | None = None
+        self._darkness_zones: list = []
+        # Tiles where Magical Light cancelled Darkness, and the Magical Light
+        # zones as the vision rule wants them (see aoe.sight_zones).
+        self._darkness_cancelled: frozenset = frozenset()
+        self._light_zones: list = []
+        self._darkness_all: frozenset = frozenset()
+        # Player without True Sight: tiles to paint as solid darkness — every
+        # tile of each zone the player is looking at (or standing in).
+        self._dark_shown: set = set()
+        # Player without True Sight standing in Darkness: sees nothing, and
+        # cannot tell how far the darkness reaches — the whole map goes black.
+        self._blind: bool = False
+        # Light level of each tile in sight (1.0 and above = fully lit), from
+        # compute_vision; decides the shadow drawn on it.
+        self._light_levels: dict = {}
+        # Cached fog overlay of the minimap and what it was built from
+        self._minimap_fog_key: tuple | None = None
+        self._minimap_fog_surface = None
         # Transient status line: (text, time.monotonic() when it expires)
         self._flash: tuple | None = None
         self._chat_unread: bool = False  # unread message arrived while chat closed
@@ -402,6 +346,7 @@ class MapManager:
         """Draw map objects (furniture) — after draw_map(), before fog and tokens."""
         if not self.server.map_objects:
             return
+        col0, col1, row0, row1 = self._visible_tiles(screen)
         for obj in self.server.map_objects:
             pos = obj.get("pos")
             icon_file = obj.get("icon")
@@ -411,6 +356,13 @@ class MapManager:
             if pos is None:
                 continue
             col, row = pos
+            if (
+                col + width <= col0
+                or col >= col1
+                or row + height <= row0
+                or row >= row1
+            ):
+                continue  # off screen
             px_w = width * self.tile_size
             px_h = height * self.tile_size
             x = col * self.tile_size + self.offset_x
@@ -441,13 +393,15 @@ class MapManager:
 
     def render(self, screen):
         screen.fill((0, 0, 0))
+        if self._player_name:
+            self._update_los()  # first: the layers below depend on what is in sight
         self.draw_map(screen)
         self.draw_objects(screen)
         self.draw_lights(screen)
         self.draw_aoes(screen)
         if self._player_name:
-            self._update_los()
             self._draw_fog(screen)
+            self._draw_darkness(screen)
         self.draw_grid(screen)
         self._draw_highlights(screen)
         mx, my = pygame.mouse.get_pos()
@@ -518,6 +472,10 @@ class MapManager:
             )
 
     def load_icon(self, file):
+        if pygame.display.get_surface() is None:
+            # No map window yet (or it was closed): an image cannot be converted
+            # without one.  init_pygame() loads every icon when the map opens.
+            return None
         try:
             img = pygame.image.load(
                 os.path.join(self.dir_path, "Assets", "Combatants", file)
@@ -531,6 +489,8 @@ class MapManager:
         return self.icons.get(file)
 
     def load_object_icon(self, file):
+        if pygame.display.get_surface() is None:
+            return None  # see load_icon()
         try:
             img = pygame.image.load(
                 os.path.join(self.dir_path, "Assets", "Objects", file)
@@ -749,8 +709,37 @@ class MapManager:
     # AoE picker
     # ------------------------------------------------------------------
 
-    _AOE_COLORS = PLAYER_COLORS
+    # Plain AoE colours, plus the Darkness zone (which is not just a colour:
+    # see Core/aoe.py).  Black and Darkness are drawn denser than the rest;
+    # this is how the DM, and a player with True Sight, see a Darkness zone.
+    _AOE_COLORS = {
+        **PLAYER_COLORS,
+        "black": (0, 0, 0),
+        DARKNESS: (26, 10, 48),
+        MAGICAL_LIGHT: (255, 244, 200),
+    }
     _AOE_ALPHA = 55
+    _AOE_ALPHAS = {"black": 120, DARKNESS: 170, MAGICAL_LIGHT: 70}
+    # Darkness as a player without True Sight sees it: solid, and not quite
+    # the pure black of unexplored fog.
+    _DARKNESS_SOLID = (10, 4, 18)
+    # Fog over tiles a player has seen but does not see now (0 = none, 255 =
+    # black): almost black, yet remembered walls still tell apart from floor.
+    # Tune by eye; the minimap uses the same value.
+    _MEMORY_FOG_ALPHA = 190
+    # Shadow on tiles in sight.  A tile is at baseline (drawn as it is, no
+    # shadow) while it lies within this share of a light's radius; from there
+    # out the shadow builds up, and at the edge of the radius the tile is as
+    # dark as a remembered one.  Tune by eye: higher = a shorter shadow at the
+    # rim, lower = darker rooms.  (Several lights add up: see _shadow_share.)
+    _BASELINE_SHARE = 0.5
+
+    def _aoe_picker_colors(self) -> tuple:
+        """What the AoE picker offers: the plain colours for everyone, and
+        the Darkness and Magical Light zones for the DM only."""
+        if self._player_name is None:
+            return AOE_COLOR_NAMES + (DARKNESS, MAGICAL_LIGHT)
+        return AOE_COLOR_NAMES
 
     def _run_aoe_picker_subprocess(self) -> dict | None:
         """Blocking: ask shape/size/aperture/color via subprocess tkinter.
@@ -759,22 +748,12 @@ class MapManager:
         import sys
 
         _shapes = ("sphere", "cone", "line")
-        _colors = (
-            "red",
-            "orange",
-            "amber",
-            "lime",
-            "green",
-            "teal",
-            "sky",
-            "blue",
-            "purple",
-            "pink",
-        )
+        _colors = self._aoe_picker_colors()
+        _color_arg = ",".join(_colors)
         if getattr(sys, "frozen", False):
             try:
                 result = subprocess.run(
-                    [sys.executable, "--_picker", "aoe"],
+                    [sys.executable, "--_picker", "aoe", _color_arg],
                     capture_output=True,
                     text=True,
                     timeout=300,
@@ -823,8 +802,10 @@ class MapManager:
             "    else:\n"
             "        ap_lbl.grid_remove(); ap_spin.grid_remove()\n"
             "tk.Label(root,text='Color:',font=('Arial',10,'bold')).grid(row=6,column=0,columnspan=2,sticky='w',padx=14,pady=(10,2))\n"
-            "for i,c in enumerate(('red','orange','amber','lime','green','teal','sky','blue','purple','pink')):\n"
-            "    tk.Radiobutton(root,text=c,variable=color_var,value=c).grid(row=7+i,column=0,columnspan=2,sticky='w',padx=28)\n"
+            "colors=sys.argv[1].split(',')\n"
+            "for i,c in enumerate(colors):\n"
+            f"    label={ZONE_LABELS!r}.get(c,c)\n"
+            "    tk.Radiobutton(root,text=label,variable=color_var,value=c).grid(row=7+i,column=0,columnspan=2,sticky='w',padx=28)\n"
             "result=[]\n"
             "def _ok():\n"
             "    try: sz=max(1,min(30,int(size_var.get())))\n"
@@ -835,7 +816,7 @@ class MapManager:
             "        except: ap=53.0\n"
             "    result.append(shape_var.get()); result.append(sz); result.append(ap); result.append(color_var.get())\n"
             "    root.destroy()\n"
-            "tk.Button(root,text='Place',width=10,command=_ok).grid(row=17,column=0,columnspan=2,pady=(10,12))\n"
+            "tk.Button(root,text='Place',width=10,command=_ok).grid(row=7+len(colors),column=0,columnspan=2,pady=(10,12))\n"
             "root.bind('<Return>',lambda e:_ok())\n"
             "root.mainloop()\n"
             "if not result: sys.exit(0)\n"
@@ -843,7 +824,7 @@ class MapManager:
         )
         try:
             result = subprocess.run(
-                [sys.executable, "-c", script],
+                [sys.executable, "-c", script, _color_arg],
                 capture_output=True,
                 text=True,
                 timeout=300,
@@ -901,13 +882,18 @@ class MapManager:
     def draw_lights(self, screen):
         """Draw LOS-aware tile-based light glows above the map, below fog.
         Uses compute_los so walls and corners block the light correctly.
-        Wall and void tiles are excluded from illumination."""
+        Wall and void tiles are excluded from illumination.
+
+        A player sees a glow only on the tiles in sight right now: a light is
+        not part of what is remembered about an explored area, so it does not
+        show through the fog (and neither does one lit or put out since)."""
         if not self.server.light_sources or not self.map_data:
             return
         ts = self.tile_size
-        rows = len(self.map_data)
-        cols = len(self.map_data[0])
         tile_surf = pygame.Surface((ts, ts), pygame.SRCALPHA)
+        col0, col1, row0, row1 = self._visible_tiles(screen)
+        in_sight = self._current_los if self._player_name else None
+        darkness = self._darkness_now()  # swallows light: for the DM's view too
         for ls in self.server.light_sources:
             pos = ls.get("pos")
             radius = ls.get("radius", 4)
@@ -916,6 +902,15 @@ class MapManager:
             if pos is None:
                 continue
             lc, lr = pos
+            if (lc, lr) in darkness:
+                continue  # a light inside Darkness lights nothing
+            if (
+                lc + radius < col0
+                or lc - radius >= col1
+                or lr + radius < row0
+                or lr - radius >= row1
+            ):
+                continue  # nothing this light reaches is on screen
             rgb = self._LIGHT_COLORS.get(color, (255, 180, 60))
             is_dark = color == "black"
             lit_tiles = compute_los(
@@ -925,11 +920,16 @@ class MapManager:
                 self.server.door_states,
                 self.server.iron_door_states,
                 self.server.secret_door_states,
+                blocked=darkness,
             )
             for tc, tr in lit_tiles:
-                # Skip non-floor tiles (walls, voids)
-                if not (0 <= tr < rows and 0 <= tc < cols):
+                if (tc, tr) in darkness:
                     continue
+                # Skip tiles off screen and non-floor tiles (walls, voids)
+                if not (row0 <= tr < row1 and col0 <= tc < col1):
+                    continue
+                if in_sight is not None and (tc, tr) not in in_sight:
+                    continue  # player: remembered or unexplored tile
                 tile_type = self.map_data[tr][tc]
                 if tile_type in (0, 2):  # void, wall
                     continue
@@ -964,12 +964,18 @@ class MapManager:
         ox, oy = self.offset_x, self.offset_y
         is_dm = self._player_name is None
 
-        def _paint(aoe_dict, alpha_override=None):
-            rgb = self._AOE_COLORS.get(aoe_dict.get("color", "red"), (220, 40, 40))
-            alpha = alpha_override if alpha_override is not None else self._AOE_ALPHA
+        sees_darkness = self._sees_through_darkness()
+        self._darkness_now()  # the cancelled tiles, for the two zones below
+
+        def _paint(aoe_dict):
+            color = aoe_dict.get("color", "red")
+            rgb = self._AOE_COLORS.get(color, (220, 40, 40))
+            alpha = self._AOE_ALPHAS.get(color, self._AOE_ALPHA)
+            if aoe_dict.get("hidden", False):
+                alpha //= 2  # not shown to the players yet
             surf = pygame.Surface((ts, ts), pygame.SRCALPHA)
             surf.fill((*rgb, alpha))
-            for c, r in _aoe_tiles(
+            tiles = _aoe_tiles(
                 aoe_dict,
                 rows,
                 cols,
@@ -977,7 +983,15 @@ class MapManager:
                 self.server.door_states,
                 self.server.iron_door_states,
                 self.server.secret_door_states,
-            ):
+            )
+            # Where Darkness and Magical Light overlap they cancel: neither
+            # is drawn there.  A player sees the light's glow only on tiles
+            # in sight, as for any light.
+            if is_active_darkness(aoe_dict) or is_active_magical_light(aoe_dict):
+                tiles -= self._darkness_cancelled
+                if is_active_magical_light(aoe_dict) and not is_dm:
+                    tiles &= self._current_los
+            for c, r in tiles:
                 screen.blit(surf, (c * ts + ox, r * ts + oy))
 
         dragging_id = self._dragging_aoe["id"] if self._dragging_aoe else None
@@ -990,7 +1004,9 @@ class MapManager:
             hidden = aoe.get("hidden", False)
             if hidden and not is_dm and aoe.get("owner") != self._player_name:
                 continue  # hidden AoEs invisible to players who don't own them
-            _paint(aoe, alpha_override=self._AOE_ALPHA // 2 if hidden else None)
+            if is_active_darkness(aoe) and not sees_darkness:
+                continue  # shown as solid blackness instead: _draw_darkness()
+            _paint(aoe)
 
         if self._dragging_aoe is not None and self._dragging_aoe_committed:
             _paint(dict(self._dragging_aoe, anchor=list(self._dragging_aoe_anchor)))
@@ -1329,42 +1345,57 @@ class MapManager:
             return True
         return bool(self.server.player_aoe_locks.get(self._player_name))
 
-    def _toolbar_button_rects(self, screen_w: int) -> dict:
-        """Compute toolbar button rects from current screen width."""
-        x0 = screen_w - TOOLBAR_WIDTH + 8
-        rects = {
-            "select": pygame.Rect(x0, 12, 44, 44),
-            "highlight": pygame.Rect(x0, 64, 44, 44),
-            "ruler": pygame.Rect(x0, 116, 44, 44),
-            "clear": pygame.Rect(x0, 168, 44, 44),
-        }
-        if self._chat_toggle_fn is not None:
-            rects["chat"] = pygame.Rect(x0, rects["clear"].bottom + 16, 44, 44)
-        if self._player_name is not None:
-            chat_bottom = (
-                rects["chat"].bottom if "chat" in rects else rects["clear"].bottom
-            )
-            rects["recenter"] = pygame.Rect(x0, chat_bottom + 8, 44, 44)
-            rects["add_aoe"] = pygame.Rect(x0, rects["recenter"].bottom + 16, 44, 44)
+    def _toolbar_layout(self, screen_w: int) -> tuple:
+        """Place the toolbar buttons in two columns.
+
+        Returns ``(rects, separators)``: the button rects by name, and the y
+        of the line drawn between each group of buttons.  A button that is
+        not available in this mode (chat for the DM, objects for a player…)
+        is simply absent, and the ones after it close the gap.
+        """
         if self._player_name is None:
-            rects["recenter_all"] = pygame.Rect(x0, rects["clear"].bottom + 16, 44, 44)
-            rects["add_object"] = pygame.Rect(
-                x0, rects["recenter_all"].bottom + 16, 44, 44
-            )
-            rects["remove_object"] = pygame.Rect(
-                x0, rects["add_object"].bottom + 8, 44, 44
-            )
-            rects["add_light"] = pygame.Rect(
-                x0, rects["remove_object"].bottom + 16, 44, 44
-            )
-            rects["remove_light"] = pygame.Rect(
-                x0, rects["add_light"].bottom + 8, 44, 44
-            )
-            rects["add_aoe"] = pygame.Rect(
-                x0, rects["remove_light"].bottom + 16, 44, 44
-            )
-        rects["dice"] = pygame.Rect(x0, rects["add_aoe"].bottom + 16, 44, 44)
-        return rects
+            groups = [
+                ["select", "highlight", "ruler", "clear"],
+                [
+                    "add_object",
+                    "remove_object",
+                    "add_light",
+                    "remove_light",
+                    "add_aoe",
+                    "recenter_all",
+                ],
+                ["dice"],
+            ]
+        else:
+            groups = [
+                ["select", "highlight", "ruler", "clear"],
+                ["add_aoe", "recenter"],
+                ["chat", "dice"],
+            ]
+        if self._chat_toggle_fn is None:
+            groups = [[key for key in group if key != "chat"] for group in groups]
+
+        size, gap, margin = 44, 8, 8
+        left = screen_w - TOOLBAR_WIDTH + margin
+        rects, separators = {}, []
+        y = 12
+        for group in groups:
+            if not group:
+                continue
+            if rects:
+                separators.append(y)  # halfway between the two groups
+                y += gap
+            for i, key in enumerate(group):
+                column, row = i % 2, i // 2
+                rects[key] = pygame.Rect(
+                    left + column * (size + gap), y + row * (size + gap), size, size
+                )
+            y += ((len(group) + 1) // 2) * (size + gap)
+        return rects, separators
+
+    def _toolbar_button_rects(self, screen_w: int) -> dict:
+        """Toolbar button rects by name, for the current screen width."""
+        return self._toolbar_layout(screen_w)[0]
 
     def _handle_toolbar_click(self, mx, my):
         screen_w = pygame.display.get_surface().get_width()
@@ -1454,7 +1485,9 @@ class MapManager:
         pygame.draw.rect(screen, (25, 25, 35), (x0, 0, TOOLBAR_WIDTH, sh))
         pygame.draw.line(screen, (70, 70, 90), (x0, 0), (x0, sh), 1)
 
-        rects = self._toolbar_button_rects(sw)
+        rects, separators = self._toolbar_layout(sw)
+        for sep_y in separators:
+            pygame.draw.line(screen, (55, 55, 70), (x0 + 8, sep_y), (sw - 8, sep_y), 1)
         can_hl = self._can_highlight()
         is_sel = self.active_tool == "select"
         is_hl = self.active_tool == "highlight"
@@ -1515,10 +1548,6 @@ class MapManager:
                 screen, ic, (tx, cy - 5), (tx, cy - 1 if i % 2 else cy + 1), 1
             )
 
-        # --- Separator ---
-        sep_y = rects["clear"].top - 6
-        pygame.draw.line(screen, (55, 55, 70), (x0 + 8, sep_y), (sw - 8, sep_y), 1)
-
         # --- Clear button ---
         pygame.draw.rect(screen, _BG_CLEAR, rects["clear"], border_radius=4)
         pygame.draw.rect(screen, _BORDER, rects["clear"], 1, border_radius=4)
@@ -1528,8 +1557,6 @@ class MapManager:
 
         # --- Chat button (player mode only) ---
         if self._chat_toggle_fn is not None:
-            sep_y = rects["clear"].bottom + 2
-            pygame.draw.line(screen, (55, 55, 70), (x0 + 8, sep_y), (sw - 8, sep_y), 1)
             is_chat = self._chat_visible
             bg = _BG_ACTIVE if is_chat else _BG_INACTIVE
             pygame.draw.rect(screen, bg, rects["chat"], border_radius=4)
@@ -1544,13 +1571,6 @@ class MapManager:
 
         # --- Recenter-all button (DM only) ---
         if rects.get("recenter_all"):
-            pygame.draw.line(
-                screen,
-                (55, 55, 70),
-                (x0 + 8, rects["recenter_all"].top - 8),
-                (sw - 8, rects["recenter_all"].top - 8),
-                1,
-            )
             is_picking = self.active_tool == "recenter_pick"
             bg = (70, 55, 85) if is_picking else _BG_INACTIVE
             pygame.draw.rect(screen, bg, rects["recenter_all"], border_radius=4)
@@ -1565,13 +1585,6 @@ class MapManager:
         if rects.get("add_object"):
             is_add_obj = self.active_tool == "add_object"
             is_picking = self._picking_object
-            pygame.draw.line(
-                screen,
-                (55, 55, 70),
-                (x0 + 8, rects["add_object"].top - 8),
-                (sw - 8, rects["add_object"].top - 8),
-                1,
-            )
             bg = (
                 (40, 70, 40)
                 if is_add_obj
@@ -1609,13 +1622,6 @@ class MapManager:
         if rects.get("add_light"):
             is_add_light = self.active_tool == "add_light"
             is_pick_light = self._picking_light
-            pygame.draw.line(
-                screen,
-                (55, 55, 70),
-                (x0 + 8, rects["add_light"].top - 8),
-                (sw - 8, rects["add_light"].top - 8),
-                1,
-            )
             bg = (
                 (55, 50, 20)
                 if is_add_light
@@ -1652,13 +1658,6 @@ class MapManager:
             is_aoe = self.active_tool in ("aoe_place", "aoe_anchor", "aoe_rotate")
             is_pick_aoe = self._picking_aoe
             can_aoe = self._can_place_aoe()
-            pygame.draw.line(
-                screen,
-                (55, 55, 70),
-                (x0 + 8, rects["add_aoe"].top - 8),
-                (sw - 8, rects["add_aoe"].top - 8),
-                1,
-            )
             bg = (
                 (70, 30, 30)
                 if is_aoe
@@ -1685,13 +1684,6 @@ class MapManager:
 
         # --- Recenter button (player mode only) ---
         if rects.get("recenter"):
-            pygame.draw.line(
-                screen,
-                (55, 55, 70),
-                (x0 + 8, rects["recenter"].top - 4),
-                (sw - 8, rects["recenter"].top - 4),
-                1,
-            )
             pygame.draw.rect(screen, _BG_INACTIVE, rects["recenter"], border_radius=4)
             pygame.draw.rect(screen, _BORDER, rects["recenter"], 1, border_radius=4)
             cx, cy = rects["recenter"].centerx, rects["recenter"].centery - 6
@@ -1704,13 +1696,6 @@ class MapManager:
 
         # --- Dice mat button (everyone) ---
         is_dice = self._dice_mat.visible
-        pygame.draw.line(
-            screen,
-            (55, 55, 70),
-            (x0 + 8, rects["dice"].top - 8),
-            (sw - 8, rects["dice"].top - 8),
-            1,
-        )
         bg = _BG_ACTIVE if is_dice else _BG_INACTIVE
         pygame.draw.rect(screen, bg, rects["dice"], border_radius=4)
         pygame.draw.rect(screen, _BORDER, rects["dice"], 1, border_radius=4)
@@ -1852,6 +1837,7 @@ class MapManager:
         """
         while self._pending_forget:
             tiles = self._pending_forget.pop(0)
+            self._los_signature = None  # re-add whatever is still in sight
             self._explored_tiles -= tiles
             for memory in (
                 self._player_door_states,
@@ -1860,6 +1846,72 @@ class MapManager:
             ):
                 for c, r in tiles:
                     memory.pop((r, c), None)
+
+    def _darkness_now(self) -> frozenset:
+        """Tiles still under Darkness, after Magical Light has cancelled what
+        it overlaps.  Recomputed only when a zone or a door changes; also
+        refreshes ``_darkness_zones``, ``_darkness_cancelled`` and
+        ``_light_zones``."""
+        key = (
+            id(self.map_data),
+            zone_signature(self.server.aoe_areas),
+            tuple(sorted(self.server.door_states.items())),
+            tuple(sorted(self.server.iron_door_states.items())),
+            tuple(sorted(self.server.secret_door_states.items())),
+        )
+        if key != self._darkness_key:
+            zones = sight_zones(
+                self.server.aoe_areas,
+                self.map_data,
+                self.server.door_states,
+                self.server.iron_door_states,
+                self.server.secret_door_states,
+            )
+            self._darkness_zones = zones["darkness_zones"]
+            self._darkness_all = zones["darkness"]
+            self._darkness_cancelled = zones["cancelled"]
+            self._light_zones = zones["light_zones"]
+            self._darkness_key = key
+        return self._darkness_all
+
+    def _sees_through_darkness(self) -> bool:
+        """The DM always does; a player only with the True Sight condition."""
+        if self._player_name is None:
+            return True
+        me = next(
+            (c for c in self.server.combatants if c.name == self._player_name), None
+        )
+        return bool(me) and TRUE_SIGHT in me.conditions
+
+    def _draw_darkness(self, screen):
+        """Paint the Darkness zones a player without True Sight is looking at
+        as solid blackness, over the fog: nothing in them can be seen.
+
+        A player standing in Darkness gets the whole map painted instead:
+        from inside there is no telling where the darkness ends, nor any
+        sight of what was remembered.  The grid, tile highlights and the
+        player's own token are drawn afterwards and stay visible."""
+        col0, col1, row0, row1 = self._visible_tiles(screen)
+        ts = self.tile_size
+        if self._blind:
+            pygame.draw.rect(
+                screen,
+                self._DARKNESS_SOLID,
+                (
+                    col0 * ts + self.offset_x,
+                    row0 * ts + self.offset_y,
+                    (col1 - col0) * ts,
+                    (row1 - row0) * ts,
+                ),
+            )
+            return
+        for col, row in self._dark_shown:
+            if col0 <= col < col1 and row0 <= row < row1:
+                pygame.draw.rect(
+                    screen,
+                    self._DARKNESS_SOLID,
+                    (col * ts + self.offset_x, row * ts + self.offset_y, ts, ts),
+                )
 
     def _learn_door_states(self, tiles) -> bool:
         """Remember the true state of every door on *tiles* (the tiles in
@@ -1888,6 +1940,9 @@ class MapManager:
         self._apply_forgotten_tiles()
         if not self.map_data or not self._player_name:
             self._current_los = set()
+            self._dark_shown = set()
+            self._blind = False
+            self._los_signature = None
             return
         token = next(
             (
@@ -1899,75 +1954,150 @@ class MapManager:
         )
         if not token:
             self._current_los = set()
+            self._dark_shown = set()
+            self._blind = False
+            self._los_signature = None
             return
         # LOS origin = centre tile of the footprint
         s = token.size
         los_origin = [token.pos[0] + s // 2, token.pos[1] + s // 2]
-        # Sight is gated by the door states this player last saw.  Seeing a
-        # door updates that memory, which can change what is in sight (a door
-        # remembered open that is now shut), so repeat until nothing changes:
-        # a stale memory must never leak tiles into the explored set.
+
+        darkness = self._darkness_now()
+        true_sight = TRUE_SIGHT in token.conditions
+
+        # Sight only changes when one of these does; this runs every frame,
+        # so everything below is skipped while they stay the same.
+        signature = (
+            id(self.map_data),
+            tuple(los_origin),
+            self.server.unaided_sight_for(token),
+            tuple(sorted(self.server.door_states.items())),
+            tuple(sorted(self.server.iron_door_states.items())),
+            tuple(sorted(self.server.secret_door_states.items())),
+            tuple(
+                (tuple(ls["pos"]), ls.get("radius", 4))
+                for ls in self.server.light_sources
+                if ls.get("pos")
+            ),
+            self._darkness_key,
+            true_sight,
+        )
+        if signature == self._los_signature:
+            return
+        # Sight is gated by the door states this player last saw (the lights'
+        # spread follows the true ones).  Seeing a door updates that memory,
+        # which can change what is in sight (a door remembered open that is
+        # now shut), so repeat until nothing changes: a stale memory must
+        # never leak tiles into the explored set.
         for _ in range(8):
-            los = compute_los(
+            levels = {}
+            los, dark_seen = compute_vision(
                 self.map_data,
                 los_origin,
-                self.server.sight_radius_for(token),
+                self.server.unaided_sight_for(token),
+                self.server.light_sources,
                 self._player_door_states,
                 self._player_iron_door_states,
                 self._player_secret_door_states,
+                light_door_states=(
+                    self.server.door_states,
+                    self.server.iron_door_states,
+                    self.server.secret_door_states,
+                ),
+                darkness=darkness,
+                true_sight=true_sight,
+                levels=levels,
+                light_zones=self._light_zones,
             )
             if not self._learn_door_states(los):
                 break
         self._current_los = los
-        # Layer 2: a light source extends visibility only if the player can see the light source
-        # tile itself. If the source is visible, add all tiles it illuminates.
-        extend_with_lights(
-            self._current_los,
-            self.map_data,
-            self.server.light_sources,
-            self.server.door_states,
-            self.server.iron_door_states,
-            self.server.secret_door_states,
-        )
+        self._light_levels = levels
+        self._blind = not true_sight and tuple(los_origin) in darkness
+        # A zone the player is looking at is painted whole.
+        self._dark_shown = set()
+        for zone in self._darkness_zones:
+            if zone & dark_seen:
+                self._dark_shown |= zone
 
         # Accumulate into local explored set (server is authoritative but this keeps
         # rendering smooth without waiting for the server round-trip)
         self._explored_tiles.update(self._current_los)
+        self._los_signature = signature
+
+    def _visible_tiles(self, screen) -> tuple:
+        """Tiles that are at least partly inside the map area of the window,
+        as half-open ranges ``(col0, col1, row0, row1)``.  Everything drawn per
+        tile is limited to these: the rest of the map is off-screen."""
+        if not self.map_data:
+            return 0, 0, 0, 0
+        ts = self.tile_size
+        view_w = screen.get_width() - TOOLBAR_WIDTH
+        view_h = screen.get_height()
+        col0 = max(0, -self.offset_x // ts)
+        row0 = max(0, -self.offset_y // ts)
+        col1 = min(len(self.map_data[0]), (view_w - self.offset_x + ts - 1) // ts)
+        row1 = min(len(self.map_data), (view_h - self.offset_y + ts - 1) // ts)
+        return col0, max(col0, col1), row0, max(row0, row1)
+
+    def _shadow_share(self, level: float) -> float:
+        """Shadow on a tile in sight with light level *level*, as a share of
+        the remembered darkness: 0.0 = baseline, 1.0 = as dark as memory.
+
+        The level is 1 at a light and 0 at the edge of its radius, and the
+        levels of several lights add up.  No shadow while the level is at
+        least 1 - _BASELINE_SHARE; below that it builds up smoothly."""
+        free = 1.0 - self._BASELINE_SHARE
+        if level >= free:
+            return 0.0
+        if free <= 0:
+            return 1.0
+        t = (free - max(0.0, level)) / free
+        return t * t * (3 - 2 * t)
+
+    def _shadow_alpha(self, tile) -> int:
+        """Fog alpha for a tile in sight: its shadow (0 = none)."""
+        level = self._light_levels.get(tile, 1.0)
+        return int(self._MEMORY_FOG_ALPHA * self._shadow_share(level))
 
     def _draw_fog(self, screen):
         """
         Overlay fog of war on the map.
         Unexplored tiles → solid black.
-        Explored but not currently visible → dark semi-transparent overlay.
-        Currently visible → no overlay (clear).
+        Explored but not currently visible → almost black (_MEMORY_FOG_ALPHA).
+        Currently visible → clear near a light, shadowed towards the edge of
+        its radius, as dark as memory at the edge (_shadow_share).
         """
         if not self.map_data:
             return
-        rows = len(self.map_data)
-        cols = len(self.map_data[0]) if rows else 0
+        col0, col1, row0, row1 = self._visible_tiles(screen)
+        if col0 == col1 or row0 == row1:
+            return
         ts = self.tile_size
 
-        # Build a surface that covers the entire map area
-        map_w = cols * ts
-        map_h = rows * ts
-        fog = pygame.Surface((map_w, map_h), pygame.SRCALPHA)
+        # A surface covering only the tiles on screen, not the whole map
+        fog = pygame.Surface(
+            ((col1 - col0) * ts, (row1 - row0) * ts), pygame.SRCALPHA
+        )
 
         BLACK = (0, 0, 0, 255)
-        MEMORY = (0, 0, 0, 70)
+        MEMORY = (0, 0, 0, self._MEMORY_FOG_ALPHA)
 
-        for row in range(rows):
-            for col in range(cols):
-                x = col * ts
-                y = row * ts
+        for row in range(row0, row1):
+            for col in range(col0, col1):
+                x = (col - col0) * ts
+                y = (row - row0) * ts
                 tile = (col, row)
                 if tile in self._current_los:
-                    pass  # fully visible — no overlay
+                    shadow = self._shadow_alpha(tile)  # by how well it is lit
+                    if shadow:
+                        pygame.draw.rect(fog, (0, 0, 0, shadow), (x, y, ts, ts))
                 elif tile in self._explored_tiles:
                     pygame.draw.rect(fog, MEMORY, (x, y, ts, ts))
                 else:
                     pygame.draw.rect(fog, BLACK, (x, y, ts, ts))
 
-        screen.blit(fog, (self.offset_x, self.offset_y))
+        screen.blit(fog, (col0 * ts + self.offset_x, row0 * ts + self.offset_y))
 
     def _draw_highlights(self, screen):
         """Draw flickering square border glows for all active tile highlights."""
@@ -2012,8 +2142,9 @@ class MapManager:
             if self._player_name
             else self.server.iron_door_states
         )
-        for row in range(len(self.map_data)):
-            for col in range(len(self.map_data[0])):
+        col0, col1, row0, row1 = self._visible_tiles(screen)
+        for row in range(row0, row1):
+            for col in range(col0, col1):
                 x = col * self.tile_size + self.offset_x
                 y = row * self.tile_size + self.offset_y
                 tile = self.map_data[row][col]
@@ -2060,29 +2191,25 @@ class MapManager:
     def draw_grid(self, screen):
         if not self.map_data:
             return
-        rows = len(self.map_data)
-        cols = len(self.map_data[0])
+        col0, col1, row0, row1 = self._visible_tiles(screen)
+        if col0 == col1 or row0 == row1:
+            return
         sw, sh = screen.get_size()
         grid_surf = pygame.Surface((sw, sh), pygame.SRCALPHA)
         grid_color = (200, 200, 200, 50)  # white-ish, very transparent
+        # Only the lines on screen, each spanning only the tiles on screen
+        left = col0 * self.tile_size + self.offset_x
+        right = col1 * self.tile_size + self.offset_x
+        top = row0 * self.tile_size + self.offset_y
+        bottom = row1 * self.tile_size + self.offset_y
 
-        for col in range(cols + 1):
+        for col in range(col0, col1 + 1):
             x = col * self.tile_size + self.offset_x
-            pygame.draw.line(
-                grid_surf,
-                grid_color,
-                (x, self.offset_y),
-                (x, rows * self.tile_size + self.offset_y),
-            )
+            pygame.draw.line(grid_surf, grid_color, (x, top), (x, bottom))
 
-        for row in range(rows + 1):
+        for row in range(row0, row1 + 1):
             y = row * self.tile_size + self.offset_y
-            pygame.draw.line(
-                grid_surf,
-                grid_color,
-                (self.offset_x, y),
-                (cols * self.tile_size + self.offset_x, y),
-            )
+            pygame.draw.line(grid_surf, grid_color, (left, y), (right, y))
 
         screen.blit(grid_surf, (0, 0))
 
@@ -2126,7 +2253,10 @@ class MapManager:
                         ),
                         None,
                     )
-                    if viewer and "See-invisible" in viewer.conditions:
+                    if viewer and (
+                        "See-invisible" in viewer.conditions
+                        or TRUE_SIGHT in viewer.conditions
+                    ):
                         show_faded = True  # player with see-invis: show faded
                     else:
                         continue  # ordinary player: fully hidden
@@ -2319,23 +2449,43 @@ class MapManager:
                 f"[Map] Minimap click at ({mx},{my}) -> recentered to frac ({frac_x:.2f},{frac_y:.2f})"
             )
 
+    def _minimap_fog(self, size) -> "pygame.Surface":
+        """The fog overlay for the minimap, one pixel per tile scaled to
+        *size*.  Rebuilt only when what the player sees or remembers changes."""
+        key = (
+            id(self.map_data),
+            self._los_signature,
+            len(self._explored_tiles),
+            len(self._current_los),
+            size,
+        )
+        if key != self._minimap_fog_key:
+            rows = len(self.map_data)
+            cols = len(self.map_data[0])
+            fog_px = pygame.Surface((cols, rows), pygame.SRCALPHA)
+            fog_px.fill((0, 0, 0, 255))
+            for c, r in list(self._explored_tiles):
+                if 0 <= r < rows and 0 <= c < cols:
+                    fog_px.set_at((c, r), (0, 0, 0, self._MEMORY_FOG_ALPHA))
+            for c, r in list(self._current_los):
+                if 0 <= r < rows and 0 <= c < cols:
+                    fog_px.set_at((c, r), (0, 0, 0, self._shadow_alpha((c, r))))
+            self._minimap_fog_surface = pygame.transform.scale(fog_px, size)
+            self._minimap_fog_key = key
+        return self._minimap_fog_surface
+
     def draw_minimap(self, screen):
         rect = self._minimap_rect()
         if rect is None:
             return
         screen.blit(self._minimap_surface, rect.topleft)
 
-        # In player mode, black out unexplored tiles
+        # In player mode the minimap follows the map: clear where the player
+        # sees now, almost black where it only remembers, black elsewhere.
         if self._player_name and self.map_data:
-            rows = len(self.map_data)
-            cols = len(self.map_data[0])
-            fog_px = pygame.Surface((cols, rows), pygame.SRCALPHA)
-            fog_px.fill((0, 0, 0, 255))
-            for c, r in self._explored_tiles:
-                if 0 <= r < rows and 0 <= c < cols:
-                    fog_px.set_at((c, r), (0, 0, 0, 0))
-            fog_surf = pygame.transform.scale(fog_px, (rect.width, rect.height))
-            screen.blit(fog_surf, rect.topleft)
+            screen.blit(self._minimap_fog(rect.size), rect.topleft)
+            if self._blind:
+                pygame.draw.rect(screen, self._DARKNESS_SOLID, rect)
 
         # Viewport rectangle
         rows = len(self.map_data)
@@ -2468,41 +2618,29 @@ class MapManager:
                         self._ruler_start = None
                         if self._rotating_aoe is not None:
                             if self._rotating_aoe_committed:
-                                p = self._rotating_aoe
-                                self._submit({"action": "aoe_remove", "id": p["id"]})
                                 self._submit(
                                     {
-                                        "action": "aoe_add",
-                                        "anchor": p["anchor"],
-                                        "shape": p["shape"],
-                                        "size": p["size"],
-                                        "angle": round(self._rotating_aoe_angle, 2),
-                                        "aperture": p["aperture"],
-                                        "color": p["color"],
-                                        "owner": p.get("owner"),
-                                        "hidden": p.get("hidden", False),
+                                        "action": "aoe_update",
+                                        "id": self._rotating_aoe["id"],
+                                        "fields": {
+                                            "angle": round(self._rotating_aoe_angle, 2)
+                                        },
                                     }
                                 )
                             self._rotating_aoe = None
                             self._rotating_aoe_committed = False
                         elif self._dragging_aoe is not None:
                             if self._dragging_aoe_committed:
-                                p = self._dragging_aoe
-                                self._submit({"action": "aoe_remove", "id": p["id"]})
                                 self._submit(
                                     {
-                                        "action": "aoe_add",
-                                        "anchor": [
-                                            round(v, 3)
-                                            for v in self._dragging_aoe_anchor
-                                        ],
-                                        "shape": p["shape"],
-                                        "size": p["size"],
-                                        "angle": p["angle"],
-                                        "aperture": p["aperture"],
-                                        "color": p["color"],
-                                        "owner": p.get("owner"),
-                                        "hidden": p.get("hidden", False),
+                                        "action": "aoe_update",
+                                        "id": self._dragging_aoe["id"],
+                                        "fields": {
+                                            "anchor": [
+                                                round(v, 3)
+                                                for v in self._dragging_aoe_anchor
+                                            ]
+                                        },
                                     }
                                 )
                             else:
@@ -2663,12 +2801,11 @@ class MapManager:
                 if (is_dm or (is_own and self._can_place_aoe())) and _aoe_hide_rect(
                     aoe, ts, ox, oy
                 ).collidepoint(mx, my):
-                    self._submit({"action": "aoe_remove", "id": aoe["id"]})
                     self._submit(
                         {
-                            **aoe,
-                            "action": "aoe_add",
-                            "hidden": not aoe.get("hidden", False),
+                            "action": "aoe_update",
+                            "id": aoe["id"],
+                            "fields": {"hidden": not aoe.get("hidden", False)},
                         }
                     )
                     return

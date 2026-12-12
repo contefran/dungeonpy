@@ -720,3 +720,190 @@ def test_load_map_clears_highlights(server, tmp_path):
     map_file.write_text("111\n101\n111\n")
     server.process_intent({"action": "load_map", "path": str(map_file)})
     assert server.tile_highlights == []
+
+
+# --- duplicate_combatant ---
+
+
+def duplicate(server, name):
+    return server.process_intent({"action": "duplicate_combatant", "name": name})
+
+
+def test_duplicate_adds_a_numbered_copy(server):
+    add(server, "Goblin", 12, hp=7)
+    events = duplicate(server, "Goblin")
+    assert [c.name for c in server.combatants] == ["Goblin", "Goblin 2"]
+    copy = server.combatants[1]
+    assert (copy.initiative, copy.hp) == (12, 7)
+    assert events[0]["action"] == "combatant_added"
+    assert events[0]["combatant"]["name"] == "Goblin 2"
+
+
+def test_duplicate_names_continue_the_numbering(server):
+    add(server, "Goblin", 12)
+    duplicate(server, "Goblin")  # Goblin 2
+    duplicate(server, "Goblin")  # Goblin 3: "Goblin 2" is taken
+    duplicate(server, "Goblin 2")  # Goblin 4: "Goblin 3" is taken
+    assert [c.name for c in server.combatants] == [
+        "Goblin",
+        "Goblin 2",
+        "Goblin 3",
+        "Goblin 4",
+    ]
+
+
+def test_duplicate_keeps_a_number_glued_to_the_name(server):
+    add(server, "Orc7", 5)
+    duplicate(server, "Orc7")
+    assert server.combatants[1].name == "Orc8"
+
+
+def test_duplicate_is_a_fresh_creature(server):
+    server.process_intent(
+        {
+            "action": "add_combatant",
+            "combatant": {
+                "name": "Ogre",
+                "initiative": 8,
+                "hp": 3,
+                "max_hp": 59,
+                "conditions": ["Prone"],
+                "condition_timers": {"Prone": [2, 8]},
+                "pos": [4, 4],
+                "icon": "Orc.png",
+                "size": 2,
+                "notes": "club +6",
+                "sight_radius": 12,
+            },
+        }
+    )
+    duplicate(server, "Ogre")
+    copy = server.combatants[1]
+    # the creature itself is copied...
+    assert (copy.max_hp, copy.icon, copy.size) == (59, "Orc.png", 2)
+    assert (copy.notes, copy.sight_radius) == ("club +6", 12)
+    # ...its current state is not
+    assert copy.hp == 59
+    assert copy.conditions == [] and copy.condition_timers == {}
+    assert copy.pos is None
+
+
+def test_duplicate_of_a_pc_is_not_a_pc(server):
+    server.process_intent(
+        {
+            "action": "add_combatant",
+            "combatant": {
+                "name": "Alice",
+                "initiative": 15,
+                "is_pc": True,
+                "color": "#4488FF",
+                "portrait_source": "Human_09.png",
+            },
+        }
+    )
+    duplicate(server, "Alice")
+    copy = server.combatants[1]
+    assert copy.is_pc is False
+    assert copy.color is None and copy.portrait_source is None
+
+
+def test_duplicate_keeps_the_active_turn(server):
+    add(server, "A", 20)
+    add(server, "B", 10)
+    server.process_intent({"action": "advance_turn"})  # B is active
+    duplicate(server, "A")
+    assert server.get_active().name == "B"
+
+
+def test_duplicate_unknown_name_does_nothing(server):
+    assert duplicate(server, "Nobody") == []
+
+
+def test_duplicate_can_be_undone(server):
+    add(server, "Goblin", 12)
+    duplicate(server, "Goblin")
+    events = server.process_intent({"action": "undo"})
+    assert [c.name for c in server.combatants] == ["Goblin"]
+    assert events[-1]["label"] == "duplicate Goblin"
+
+
+# --- temporary hit points ---
+
+
+def add_with_temp(server, name, hp, temp_hp, max_hp=None):
+    server.process_intent(
+        {
+            "action": "add_combatant",
+            "combatant": {
+                "name": name,
+                "initiative": 10,
+                "hp": hp,
+                "max_hp": max_hp,
+                "temp_hp": temp_hp,
+            },
+        }
+    )
+    return server.combatants[-1]
+
+
+def damage(server, name, amount):
+    return server.process_intent(
+        {"action": "apply_damage", "name": name, "amount": amount}
+    )
+
+
+def test_damage_is_taken_from_temp_hp_first(server):
+    c = add_with_temp(server, "A", hp=20, temp_hp=5)
+    damage(server, "A", 3)
+    assert (c.hp, c.temp_hp) == (20, 2)
+
+
+def test_damage_beyond_temp_hp_reaches_hp(server):
+    c = add_with_temp(server, "A", hp=20, temp_hp=5)
+    events = damage(server, "A", 8)
+    assert (c.hp, c.temp_hp) == (17, 0)
+    assert events[0]["combatant"]["temp_hp"] == 0
+
+
+def test_temp_hp_can_save_from_dropping(server):
+    c = add_with_temp(server, "A", hp=1, temp_hp=5)
+    damage(server, "A", 5)
+    assert (c.hp, c.temp_hp) == (1, 0)
+    assert "Unconscious" not in c.conditions
+
+
+def test_fully_absorbed_damage_leaves_untracked_hp_alone(server):
+    c = add_with_temp(server, "A", hp=None, temp_hp=5)
+    damage(server, "A", 4)
+    assert (c.hp, c.temp_hp) == (None, 1)
+    assert c.conditions == []
+
+
+def test_healing_does_not_restore_temp_hp(server):
+    c = add_with_temp(server, "A", hp=10, temp_hp=5, max_hp=20)
+    damage(server, "A", 8)  # temp gone, hp 7
+    server.process_intent({"action": "apply_heal", "name": "A", "amount": 50})
+    assert (c.hp, c.temp_hp) == (20, 0)
+
+
+def test_update_combatant_sets_and_clamps_temp_hp(server):
+    add(server, "A", 10)
+    for given, stored in ((6, 6), (-2, 0), ("x", 0), (None, 0)):
+        server.process_intent(
+            {"action": "update_combatant", "name": "A", "fields": {"temp_hp": given}}
+        )
+        assert server.combatants[0].temp_hp == stored
+
+
+def test_duplicate_does_not_copy_temp_hp(server):
+    add_with_temp(server, "Goblin", hp=7, temp_hp=5)
+    duplicate(server, "Goblin")
+    assert [c.temp_hp for c in server.combatants] == [5, 0]
+
+
+def test_undo_gives_temp_hp_back(server):
+    c = add_with_temp(server, "A", hp=20, temp_hp=5)
+    damage(server, "A", 8)
+    server.process_intent({"action": "undo"})
+    c = server.combatants[0]
+    assert (c.hp, c.temp_hp) == (20, 5)

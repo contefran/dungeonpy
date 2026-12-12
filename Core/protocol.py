@@ -14,6 +14,7 @@ Error   (server → client): {"type": "error",    "seq": int, "reason": str, "cl
 
 INTENTS: dict[str, list[str]] = {
     "add_combatant": ["combatant"],
+    "duplicate_combatant": ["name"],  # DM only — fresh, unplaced copy; server names it
     "update_combatant": ["name", "fields"],
     "delete_combatant": ["name"],
     "move_up": ["name"],
@@ -43,11 +44,14 @@ INTENTS: dict[str, list[str]] = {
     "clear_highlights": ["owner"],
     "recenter_all": ["pos"],  # DM only — broadcast view recenter to all players
     "set_visibility_radius": ["radius"],  # DM only
+    "set_map_lit": ["lit"],  # DM only — True: daylight, False: only lit tiles are seen
     "add_map_object": ["pos", "icon", "width", "height"],  # DM only
     "remove_map_object": ["pos"],  # DM only — pos is the object's top-left
     "add_light_source": ["pos", "radius", "color"],  # DM only
     "remove_light_source": ["pos"],  # DM only
     "aoe_add": ["anchor", "shape", "size", "angle", "aperture", "color"],  # DM only
+    # Move / rotate / show or hide: fields may hold anchor, angle, hidden.
+    "aoe_update": ["id", "fields"],
     "aoe_remove": ["id"],  # DM only
     # Sent once by a player on connect to claim their color, icon, and portrait source.
     # Server rejects if color or portrait_source is already taken by another combatant,

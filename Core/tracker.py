@@ -62,6 +62,7 @@ _COND_ABBREV = {
     "Prone": "Prn",
     "Restrained": "Rst",
     "See-invisible": "SeI",
+    "True Sight": "TrS",
     "Stunned": "Stn",
     "Unconscious": "Unc",
     "Dead": "Ded",
@@ -96,6 +97,8 @@ class Tracker:
             0  # counter: suppress this many upcoming TABLE events
         )
         self._selected_index = None
+        # (hp, temp_hp) the form last showed for the selected combatant
+        self._form_hit_points: tuple | None = None
         self._pending_timers = {}  # condition → expiry turn, set during the current edit session
         # Default-radius changes submitted but not yet echoed back by the server
         self._default_sight_in_flight = 0
@@ -125,6 +128,7 @@ class Tracker:
             "Prone",
             "Restrained",
             "See-invisible",
+            "True Sight",
             "Stunned",
             "Unconscious",
             "Dead",
@@ -198,6 +202,19 @@ class Tracker:
 
         if action == "combatant_updated":
             self.refresh_table(self._selected_index)
+            # Damage and healing change the selected combatant's hit points
+            # under the form: show the new numbers, or a later "Apply Stats"
+            # would write the old ones back.  Fields the DM is still typing in
+            # are left alone when the hit points did not change.
+            if self._selected_index is not None and self._selected_index < len(
+                self.server.combatants
+            ):
+                c = self.server.combatants[self._selected_index]
+                if (
+                    c.name == event.get("combatant", {}).get("name")
+                    and (c.hp, c.temp_hp) != self._form_hit_points
+                ):
+                    self._show_hit_points(c)
 
         elif action == "combatant_added":
             self.refresh_table(self._selected_index)
@@ -269,6 +286,9 @@ class Tracker:
                 self._connected_players[name][lock_type] = event["locked"]
                 self._refresh_players_table()
 
+        elif action == "map_lit_changed":
+            self.window["-MAP_LIT-"].update(bool(event.get("lit", False)))
+
         elif action == "visibility_radius_changed":
             self._default_sight_in_flight = max(0, self._default_sight_in_flight - 1)
             self._sync_default_sight_ui(default_slider=False)
@@ -317,6 +337,7 @@ class Tracker:
         self._map_path = map_path
         self._map_visible = map_visible
         has_map = bool(map_path)
+        self.window["-MAP_LIT-"].update(self.server.map_lit)
         self.window["Toggle Map"].update(disabled=not has_map)
         if has_map:
             self.window["Toggle Map"].update(
@@ -336,19 +357,38 @@ class Tracker:
         """Fill the edit form with combatant *c*'s current values."""
         self.window["-NAME-"].update(c.name)
         self.window["-INITIATIVE-"].update(c.initiative)
-        self.window["-HP-"].update("" if c.hp is None else c.hp)
         self.window["-MAX_HP-"].update("" if c.max_hp is None else c.max_hp)
         self.window["-IS_PC-"].update(c.is_pc)
         self.window["-SIZE-"].update(c.size)
         for cond in self.condition_list:
             self.window[f"-COND_{cond}-"].update(cond in c.conditions)
         self._show_char_sight(c.sight_radius)
+        self._show_hit_points(c)
+
+    def _show_hit_points(self, c):
+        """Show *c*'s HP and temporary HP in the form, and remember them as
+        the values the form was last given by the server."""
+        self.window["-HP-"].update("" if c.hp is None else c.hp)
+        self.window["-TEMP_HP-"].update(c.temp_hp or "")
+        self._form_hit_points = (c.hp, c.temp_hp)
+
+    @staticmethod
+    def _temp_hp_from_form(values) -> int:
+        """Temp HP typed in the form (blank = none).  Raises ValueError on junk."""
+        text = values.get("-TEMP_HP-", "").strip()
+        if not text:
+            return 0
+        if not text.isdigit():
+            raise ValueError("Temp HP must be a whole number, 0 or more.")
+        return int(text)
 
     def _clear_form(self):
         self.window["-NAME-"].update("")
         self.window["-INITIATIVE-"].update("")
         self.window["-HP-"].update("")
         self.window["-MAX_HP-"].update("")
+        self.window["-TEMP_HP-"].update("")
+        self._form_hit_points = None
         self.window["-IS_PC-"].update(False)
         self.window["-SIZE-"].update("1")
         for cond in self.condition_list:
@@ -529,6 +569,12 @@ class Tracker:
                 sg.Input(key="-HP-", size=(5, 1)),
                 sg.Text("Max HP:", font=table_font),
                 sg.Input(key="-MAX_HP-", size=(5, 1)),
+                sg.Text("Temp:", font=table_font),
+                sg.Input(
+                    key="-TEMP_HP-",
+                    size=(5, 1),
+                    tooltip="Temporary hit points: damage takes these first",
+                ),
                 sg.Text("   Change:", font=table_font),
                 sg.Input("0", key="-HP_CHANGE-", size=(5, 1)),
                 sg.Button("Wound"),
@@ -570,6 +616,10 @@ class Tracker:
             [
                 sg.Button("Add New"),
                 sg.Button("Apply Stats"),
+                sg.Button(
+                    "Duplicate",
+                    tooltip="Add a fresh copy of the selected combatant",
+                ),
                 sg.Button("Delete Selected"),
                 sg.Button("▲ Move Up"),
                 sg.Button("▼ Move Down"),
@@ -581,6 +631,16 @@ class Tracker:
                 sg.Text("Map:", font=table_font),
                 sg.Button("Load Map", key="Load Map"),
                 sg.Button("Show Map", key="Toggle Map", disabled=True),
+                sg.Checkbox(
+                    "Lit",
+                    key="-MAP_LIT-",
+                    default=False,
+                    enable_events=True,
+                    font=table_font,
+                    tooltip="Unticked (the default): a dark map, characters see "
+                    "only what a light falls on.\nTicked: daylight, they see "
+                    "everything within their sight radius.",
+                ),
                 sg.Text("  Chat:", font=table_font),
                 sg.Button("Close Chat", key="Toggle Chat"),
                 sg.Text("", key="-CHAT_NOTIFY-", font=table_font, text_color="orange"),
@@ -641,9 +701,10 @@ class Tracker:
             notes_display = c.notes + (
                 " [" + ", ".join(timer_parts) + "]" if timer_parts else ""
             )
-            data.append(
-                [name, c.initiative, "" if c.hp is None else c.hp, notes_display]
-            )
+            hp_display = "" if c.hp is None else str(c.hp)
+            if c.temp_hp:
+                hp_display = f"{hp_display} (+{c.temp_hp})".strip()
+            data.append([name, c.initiative, hp_display, notes_display])
             row_conditions.append(list(c.conditions))
             row_names.append(c.name)
 
@@ -721,17 +782,7 @@ class Tracker:
                             log_msg(
                                 f"[Tracker] Selected index = {self._selected_index}, Combatant: {c}"
                             )
-                        self.window["-NAME-"].update(c.name)
-                        self.window["-INITIATIVE-"].update(c.initiative)
-                        self.window["-HP-"].update("" if c.hp is None else c.hp)
-                        self.window["-MAX_HP-"].update(
-                            "" if c.max_hp is None else c.max_hp
-                        )
-                        self.window["-IS_PC-"].update(c.is_pc)
-                        self.window["-SIZE-"].update(c.size)
-                        for cond in self.condition_list:
-                            self.window[f"-COND_{cond}-"].update(cond in c.conditions)
-                        self._show_char_sight(c.sight_radius)
+                        self._show_combatant(c)
                         self._submit({"action": "select", "name": c.name})
                         self.window.refresh()
             except Exception as e:
@@ -845,6 +896,11 @@ class Tracker:
                     hp = int(hp_str) if hp_str else None
                     max_hp_str = values["-MAX_HP-"].strip()
                     max_hp = int(max_hp_str) if max_hp_str else None
+                    try:
+                        temp_hp = self._temp_hp_from_form(values)
+                    except ValueError as e:
+                        sg.popup(str(e))
+                        return
                     conditions = [
                         cond
                         for cond in self.condition_list
@@ -867,6 +923,7 @@ class Tracker:
                                 "initiative": init,
                                 "hp": hp,
                                 "max_hp": max_hp,
+                                "temp_hp": temp_hp,
                                 "conditions": conditions,
                                 "icon": icon,
                                 "is_pc": values.get("-IS_PC-", False),
@@ -885,6 +942,11 @@ class Tracker:
             c = self.server.combatants[self._selected_index]
             old_name = c.name
             try:
+                temp_hp = self._temp_hp_from_form(values)
+            except ValueError as e:
+                sg.popup(str(e))
+                return
+            try:
                 size_str = values.get("-SIZE-", "1").strip()
                 fields = {
                     "name": values["-NAME-"],
@@ -895,6 +957,7 @@ class Tracker:
                     "max_hp": int(values["-MAX_HP-"].strip())
                     if values["-MAX_HP-"].strip()
                     else None,
+                    "temp_hp": temp_hp,
                     "is_pc": values.get("-IS_PC-", False),
                     "size": max(1, int(size_str)) if size_str.isdigit() else 1,
                 }
@@ -911,6 +974,11 @@ class Tracker:
                     self._selected_index = i
                     break
             self.refresh_table(self._selected_index)
+
+        elif event == "Duplicate" and self._selected_index is not None:
+            if 0 <= self._selected_index < len(self.server.combatants):
+                name = self.server.combatants[self._selected_index].name
+                self._submit({"action": "duplicate_combatant", "name": name})
 
         elif event == "Delete Selected" and self._selected_index is not None:
             if 0 <= self._selected_index < len(self.server.combatants):
@@ -1045,6 +1113,9 @@ class Tracker:
             self._submit(
                 {"action": "set_map_visible", "visible": not self._map_visible}
             )
+
+        elif event == "-MAP_LIT-":
+            self._submit({"action": "set_map_lit", "lit": bool(values["-MAP_LIT-"])})
 
         elif event == "-SIGHT_RADIUS-":
             self._default_sight_in_flight += 1

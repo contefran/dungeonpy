@@ -640,3 +640,90 @@ def test_undo_sends_players_the_snapshot_but_not_what_was_undone(bridge):
     assert undo_snapshots(player_msgs)[0]["state"]["combatants"] == []
     assert any(m.get("action") == "history_applied" for m in dm_msgs)
     assert not any(m.get("action") == "history_applied" for m in player_msgs)
+
+
+# ---------------------------------------------------------------------------
+# Darkness: only the DM places it; players get plain colours
+# ---------------------------------------------------------------------------
+
+_AOE = {
+    "action": "aoe_add",
+    "anchor": [2.0, 2.0],
+    "shape": "sphere",
+    "size": 2,
+    "angle": 0.0,
+    "aperture": 53.0,
+}
+
+
+def _player_with_aoe_permission(bridge, ws_server, intents, name="Thorin"):
+    """Connect *name* with the AoE lock on, send *intents*, return the replies
+    to each (the first message that answers it: an event or an error)."""
+
+    async def _test():
+        async with websockets.connect(ws_url(bridge)) as ws:
+            await player_hello(ws, name)
+            ws_server.player_aoe_locks[name] = True
+            replies = []
+            for intent in intents:
+                await ws.send(json.dumps(intent))
+                replies.append(json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0)))
+            return replies
+
+    return run(_test())
+
+
+def test_player_cannot_place_darkness(bridge, ws_server):
+    (reply,) = _player_with_aoe_permission(
+        bridge, ws_server, [{**_AOE, "color": "darkness"}]
+    )
+    assert reply["type"] == "error"
+    assert "only the DM" in reply["reason"]
+    assert ws_server.aoe_areas == []
+
+
+def test_player_can_place_a_black_aoe(bridge, ws_server):
+    (reply,) = _player_with_aoe_permission(
+        bridge, ws_server, [{**_AOE, "color": "black", "owner": "Thorin"}]
+    )
+    assert reply["action"] == "aoe_added"
+    assert ws_server.aoe_areas[0]["color"] == "black"
+
+
+def test_player_can_update_only_their_own_aoe(bridge, ws_server):
+    ws_server.process_intent({**_AOE, "color": "darkness", "owner": None})  # the DM's
+    dm_aoe = ws_server.aoe_areas[0]["id"]
+    own, denied = _player_with_aoe_permission(
+        bridge,
+        ws_server,
+        [
+            {**_AOE, "color": "red", "owner": "Thorin"},
+            {"action": "aoe_update", "id": dm_aoe, "fields": {"hidden": True}},
+        ],
+    )
+    assert own["action"] == "aoe_added"
+    assert denied["type"] == "error" and "their own" in denied["reason"]
+    assert ws_server.aoe_areas[0]["hidden"] is False
+
+    (moved,) = _player_with_aoe_permission(
+        bridge,
+        ws_server,
+        [
+            {
+                "action": "aoe_update",
+                "id": own["aoe"]["id"],
+                "fields": {"anchor": [4.0, 4.0]},
+            }
+        ],
+    )
+    assert moved["action"] == "aoe_updated"
+    assert moved["aoe"]["anchor"] == [4.0, 4.0]
+
+
+def test_player_cannot_place_magical_light(bridge, ws_server):
+    (reply,) = _player_with_aoe_permission(
+        bridge, ws_server, [{**_AOE, "color": "magical_light"}]
+    )
+    assert reply["type"] == "error"
+    assert "only the DM" in reply["reason"]
+    assert ws_server.aoe_areas == []

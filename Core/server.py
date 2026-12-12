@@ -16,15 +16,19 @@ Error    (server → client):  ``{"type": "error",    "seq": int,     "reason": 
 import copy
 import json
 import os
+import re
 import time
 from Core.combatant import (
     Combatant,
     SIGHT_RADIUS_MAX,
     SIGHT_RADIUS_MIN,
+    TRUE_SIGHT,
     normalize_sight_radius,
+    normalize_temp_hp,
 )
+from Core.aoe import sight_zones, zone_signature
 from Core.protocol import validate_intent, make_event, make_snapshot, make_error
-from Core.los import compute_los, extend_with_lights
+from Core.los import compute_vision
 from Core.dice import normalize_counts, roll_dice
 
 
@@ -37,6 +41,7 @@ UNDOABLE_ACTIONS = frozenset(
         "apply_damage",
         "apply_heal",
         "add_combatant",
+        "duplicate_combatant",
         "update_combatant",
         "delete_combatant",
         "move_up",
@@ -51,7 +56,9 @@ UNDOABLE_ACTIONS = frozenset(
         "add_light_source",
         "remove_light_source",
         "aoe_add",
+        "aoe_update",
         "aoe_remove",
+        "set_map_lit",
     }
 )
 
@@ -65,6 +72,7 @@ _SIGHT_ACTIONS = frozenset(
         "add_combatant",
         "update_combatant",
         "set_visibility_radius",
+        "set_map_lit",
     }
 )
 
@@ -85,7 +93,10 @@ def _describe_intent(intent: dict) -> str:
         return f"add {intent.get('combatant', {}).get('name')}"
     if action == "toggle_door":
         return "trap" if intent.get("tile_type") == 6 else "door"
+    if action == "set_map_lit":
+        return "light the map" if intent.get("lit") else "darken the map"
     return {
+        "duplicate_combatant": f"duplicate {name}",
         "update_combatant": f"edit {name}",
         "delete_combatant": f"delete {name}",
         "move_up": f"reorder {name}",
@@ -99,6 +110,7 @@ def _describe_intent(intent: dict) -> str:
         "add_light_source": "add light",
         "remove_light_source": "remove light",
         "aoe_add": "add AoE",
+        "aoe_update": "change AoE",
         "aoe_remove": "remove AoE",
     }.get(action, str(action))
 
@@ -155,6 +167,9 @@ class GameServer:
         map_grid: 2-D tile grid loaded from the active ``.txt`` map file.
         map_path: Absolute path to the loaded map file.
         map_visible: Whether the map window is currently shown to players.
+        map_lit: False (the default) = a dark map: only what a light falls on
+            is seen.  True = the map is lit (daylight): characters see
+            everything within their sight radius.
         visibility_radius: Default player LOS radius in tiles (DM-configurable,
             default 10).  A combatant with its own ``sight_radius`` overrides it.
         explored_tiles: ``{player_name: {(col, row), ...}}`` — permanently revealed tiles.
@@ -211,6 +226,7 @@ class GameServer:
         self.map_grid: list | None = None  # 2-D tile grid; included in snapshots
         self.map_path: str | None = None  # absolute path to the loaded .txt map file
         self.map_visible: bool = False  # whether the map window is shown to everyone
+        self.map_lit: bool = False  # dark unless the DM lights it (daylight)
         self.visibility_radius: int = 10  # default LOS radius in tiles (DM-configurable)
         self.explored_tiles: dict[str, set] = {}  # {player_name: {(col,row), ...}}
         self._subscribers: list = []
@@ -282,6 +298,20 @@ class GameServer:
                 return c
         return None
 
+    def _copy_name(self, name: str) -> str:
+        """First free name for a copy of *name*: "Goblin" → "Goblin 2",
+        "Goblin 2" → "Goblin 3", skipping numbers already taken."""
+        match = re.match(r"^(.*\D)(\d+)$", name)
+        if match:
+            prefix, number = match.group(1), int(match.group(2))
+        else:
+            prefix, number = f"{name} ", 1
+        taken = {c.name for c in self.combatants}
+        while True:
+            number += 1
+            if f"{prefix}{number}" not in taken:
+                return f"{prefix}{number}"
+
     def _sort(self):
         active = self.get_active()
         self.combatants.sort(key=lambda c: c.initiative, reverse=True)
@@ -323,6 +353,7 @@ class GameServer:
             "map_grid": self.map_grid,
             "map_path": self.map_path,
             "map_visible": self.map_visible,
+            "map_lit": self.map_lit,
             "tile_highlights": list(self.tile_highlights),
             "map_objects": list(self.map_objects),
             "light_sources": list(self.light_sources),
@@ -341,6 +372,13 @@ class GameServer:
     # ------------------------------------------------------------------
 
     def _apply_damage(self, combatant: Combatant, amount: int):
+        # Temporary hit points go first; only what gets through reaches HP.
+        absorbed = min(combatant.temp_hp, max(0, amount))
+        if absorbed:
+            combatant.temp_hp -= absorbed
+            amount -= absorbed
+            if amount == 0:
+                return
         current = combatant.hp if combatant.hp is not None else 0
         combatant.hp = max(0, current - amount)
         if combatant.hp == 0 and "Unconscious" not in combatant.conditions:
@@ -409,6 +447,7 @@ class GameServer:
         self.map_path = data.get("map_path")
         self.map_visible = False  # always start hidden on session resume
         self.visibility_radius = data.get("visibility_radius", 10)
+        self.map_lit = bool(data.get("map_lit", False))
         self.map_objects = list(data.get("map_objects", []))
         self.light_sources = list(data.get("light_sources", []))
         self.aoe_areas = list(data.get("aoe_areas", []))
@@ -434,6 +473,7 @@ class GameServer:
             "turn": self.turn,
             "map_path": self.map_path,
             "visibility_radius": self.visibility_radius,
+            "map_lit": self.map_lit,
             "map_objects": list(self.map_objects),
             "light_sources": list(self.light_sources),
             "aoe_areas": list(self.aoe_areas),
@@ -454,21 +494,54 @@ class GameServer:
         own = getattr(combatant, "sight_radius", None)
         return self.visibility_radius if own is None else own
 
-    def _update_explored(self, name: str, pos) -> list[dict]:
+    def unaided_sight_for(self, combatant) -> int:
+        """How far *combatant* sees without the help of light, on this map.
+
+        On a lit map that is its sight radius.  On a dark map it is nothing:
+        only what a light falls on is seen.  Use this, not sight_radius_for(),
+        to compute what a character sees.
         """
-        Compute LOS from *pos*, add newly visible tiles to explored_tiles[name],
-        and return a targeted explored_updated event if any new tiles were found.
+        return self.sight_radius_for(combatant) if self.map_lit else 0
+
+    def _sight_zones(self) -> dict:
+        """The Darkness and Magical Light in effect (see aoe.sight_zones)."""
+        return sight_zones(
+            self.aoe_areas,
+            self.map_grid,
+            self.door_states,
+            self.iron_door_states,
+            self.secret_door_states,
+        )
+
+    def _update_explored(self, name: str, pos, zones=None) -> list[dict]:
+        """
+        Compute what *name* sees from *pos* (line of sight, lights, Darkness,
+        Magical Light), add the newly visible tiles to explored_tiles[name],
+        and return a targeted explored_updated event if any new tiles were
+        found.  *zones* (from _sight_zones) saves recomputing them for
+        several characters.
         """
         if not self.map_grid or not pos:
             return []
         c = self._get(name)
         size = c.size if c else 1
         los_origin = [pos[0] + size // 2, pos[1] + size // 2] if size > 1 else pos
-        doors = (self.door_states, self.iron_door_states, self.secret_door_states)
-        los = compute_los(self.map_grid, los_origin, self.sight_radius_for(c), *doors)
-        extend_with_lights(los, self.map_grid, self.light_sources, *doors)
+        if zones is None:
+            zones = self._sight_zones()
+        seen, _dark_seen = compute_vision(
+            self.map_grid,
+            los_origin,
+            self.unaided_sight_for(c),
+            self.light_sources,
+            self.door_states,
+            self.iron_door_states,
+            self.secret_door_states,
+            darkness=zones["darkness"],
+            true_sight=bool(c) and TRUE_SIGHT in c.conditions,
+            light_zones=zones["light_zones"],
+        )
         already = self.explored_tiles.get(name, set())
-        new_tiles = los - already
+        new_tiles = seen - already
         if not new_tiles:
             return []
         self.explored_tiles.setdefault(name, set()).update(new_tiles)
@@ -488,9 +561,10 @@ class GameServer:
         have a token on the map.  Returns the explored_updated events.
         """
         events = []
+        zones = self._sight_zones()
         for c in self.combatants:
             if c.pos and (c.is_pc or c.name in self.player_move_locks):
-                events += self._update_explored(c.name, c.pos)
+                events += self._update_explored(c.name, c.pos, zones)
         return events
 
     # ------------------------------------------------------------------
@@ -513,6 +587,7 @@ class GameServer:
                 "light_sources": self.light_sources,
                 "aoe_areas": self.aoe_areas,
                 "aoe_id_seq": self._aoe_id_seq,
+                "map_lit": self.map_lit,
             }
         )
 
@@ -529,6 +604,7 @@ class GameServer:
         self.light_sources = state["light_sources"]
         self.aoe_areas = state["aoe_areas"]
         self._aoe_id_seq = state["aoe_id_seq"]
+        self.map_lit = state["map_lit"]
 
     def _clear_history(self):
         self._undo_stack.clear()
@@ -538,10 +614,9 @@ class GameServer:
         """Push an undo step for an intent that has just been applied.
 
         *before* is the state captured before it.  Nothing is recorded if the
-        intent changed nothing.  Two intents that are one gesture on screen
-        are merged into the previous step: an AoE being moved, rotated or
-        hidden (sent as a remove followed by an add) and a sight-radius slider
-        being dragged (a stream of updates to the same combatant).
+        intent changed nothing.  A sight-radius slider being dragged sends a
+        stream of updates to the same combatant: one gesture on screen, so
+        they are merged into a single step.
         """
         explored = _explored_in(events)
         if not explored and self._history_state() == before:
@@ -557,11 +632,7 @@ class GameServer:
 
         top = self._undo_stack[-1] if self._undo_stack else None
         if top is not None and now - top["time"] <= _MERGE_WINDOW:
-            aoe_changed = action == "aoe_add" and top["action"] == "aoe_remove"
-            if aoe_changed or (key is not None and key == top["key"]):
-                if aoe_changed:
-                    top["action"] = "aoe_change"
-                    top["label"] = "change AoE"
+            if key is not None and key == top["key"]:
                 for name, tiles in explored.items():
                     top["explored"].setdefault(name, set()).update(tiles)
                 top["time"] = now
@@ -672,8 +743,14 @@ class GameServer:
 
         undoable = action in UNDOABLE_ACTIONS
         before = self._history_state() if undoable else None
+        is_aoe = action in ("aoe_add", "aoe_update", "aoe_remove")
+        zones_before = zone_signature(self.aoe_areas) if is_aoe else None
         events = self._apply_intent(intent)
-        if action in _SIGHT_ACTIONS:
+        # An AoE matters to sight only if it changed the Darkness or the
+        # Magical Light in effect.
+        if action in _SIGHT_ACTIONS or (
+            is_aoe and zone_signature(self.aoe_areas) != zones_before
+        ):
             events = events + self._refresh_explored()
 
         if undoable:
@@ -797,6 +874,32 @@ class GameServer:
                 {"type": "event", "action": "combatant_added", "combatant": c.to_dict()}
             ]
 
+        if action == "duplicate_combatant":
+            source = self._get(intent.get("name"))
+            if not source:
+                return []
+            # A fresh copy of the creature, not of its current condition: full
+            # HP, no conditions, not yet on the map.  Never a PC: a player's
+            # identity (colour, portrait) belongs to one combatant only.
+            data = source.to_dict()
+            data.update(
+                name=self._copy_name(source.name),
+                hp=source.hp if source.max_hp is None else source.max_hp,
+                temp_hp=0,
+                conditions=[],
+                condition_timers={},
+                pos=None,
+                is_pc=False,
+                color=None,
+                portrait_source=None,
+            )
+            c = Combatant.from_dict(data)
+            self.combatants.append(c)
+            self._sort()
+            return [
+                {"type": "event", "action": "combatant_added", "combatant": c.to_dict()}
+            ]
+
         if action == "update_combatant":
             c = self._get(intent.get("name"))
             if c:
@@ -807,6 +910,8 @@ class GameServer:
                 for key, value in fields.items():
                     if key == "sight_radius":
                         value = normalize_sight_radius(value)
+                    elif key == "temp_hp":
+                        value = normalize_temp_hp(value)
                     if hasattr(c, key):
                         setattr(c, key, value)
                 if "Dead" in c.conditions:
@@ -1060,6 +1165,7 @@ class GameServer:
             self.light_sources = []
             self.aoe_areas = []
             self.explored_tiles = {}
+            self.map_lit = False  # a new map starts dark; the DM lights it
             self.map_visible = True  # auto-open so DM can place tokens
             return [
                 {"type": "event", "action": "map_loaded", "path": path},
@@ -1171,6 +1277,25 @@ class GameServer:
             self.aoe_areas.append(aoe)
             return [{"type": "event", "action": "aoe_added", "aoe": aoe}]
 
+        if action == "aoe_update":
+            # Move, rotate or show/hide an AoE in one step: it keeps its id
+            # and is never absent in between (a Darkness zone that vanished
+            # for a moment would show the players what it hides).
+            aoe = next(
+                (a for a in self.aoe_areas if a["id"] == intent.get("id")), None
+            )
+            if aoe is None:
+                return []
+            fields = intent.get("fields", {})
+            if "anchor" in fields:
+                anchor = fields["anchor"]
+                aoe["anchor"] = [float(anchor[0]), float(anchor[1])]
+            if "angle" in fields:
+                aoe["angle"] = float(fields["angle"])
+            if "hidden" in fields:
+                aoe["hidden"] = bool(fields["hidden"])
+            return [{"type": "event", "action": "aoe_updated", "aoe": dict(aoe)}]
+
         if action == "aoe_remove":
             aoe_id = intent.get("id")
             before = len(self.aoe_areas)
@@ -1184,6 +1309,12 @@ class GameServer:
             if pos:
                 return [{"type": "event", "action": "recenter_all", "pos": pos}]
             return []
+
+        if action == "set_map_lit":
+            self.map_lit = bool(intent.get("lit", False))
+            return [
+                {"type": "event", "action": "map_lit_changed", "lit": self.map_lit}
+            ]
 
         if action == "set_visibility_radius":
             r = int(intent.get("radius", 10))

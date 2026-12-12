@@ -96,3 +96,27 @@ def test_sight_radius_clamped():
     assert Combatant("A", 1, sight_radius=100).sight_radius == 30
     assert Combatant("B", 1, sight_radius=0).sight_radius == 1
     assert Combatant("C", 1, sight_radius="junk").sight_radius is None
+
+
+# --- temporary hit points ---
+
+
+def test_temp_hp_defaults_to_none_and_round_trips():
+    from Core.combatant import Combatant
+
+    assert Combatant("A", 10).temp_hp == 0
+    assert Combatant.from_dict({"name": "A", "initiative": 10}).temp_hp == 0  # old save
+    c = Combatant("A", 10, hp=20, temp_hp=5)
+    assert c.to_dict()["temp_hp"] == 5
+    assert Combatant.from_dict(c.to_dict()).temp_hp == 5
+
+
+def test_temp_hp_is_never_negative_or_junk():
+    from Core.combatant import normalize_temp_hp
+
+    assert normalize_temp_hp(7) == 7
+    assert normalize_temp_hp("7") == 7
+    assert normalize_temp_hp(-3) == 0
+    assert normalize_temp_hp(None) == 0
+    assert normalize_temp_hp("lots") == 0
+    assert normalize_temp_hp(True) == 0

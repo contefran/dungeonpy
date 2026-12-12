@@ -5,7 +5,6 @@ alone, how gestures merge into one step, and how the fog follows.
 import pytest
 
 from Core.combatant import Combatant
-from Core.los import compute_los, extend_with_lights
 from Core.map_manager import MapManager
 from Core.protocol import validate_intent
 from Core.server import UNDO_LIMIT, GameServer
@@ -48,9 +47,12 @@ def get(server, name):
 
 
 def load_map(server, tmp_path, text):
+    """Load a map and light it: the fog tests here rely on the sight radius
+    (a map is dark by default, and then only lit tiles are seen)."""
     map_file = tmp_path / "map.txt"
     map_file.write_text(text)
     do(server, "load_map", path=str(map_file))
+    server.map_lit = True
 
 
 def column_set(server, name):
@@ -259,13 +261,12 @@ def test_an_identity_claimed_after_a_step_survives_its_undo(server):
 AOE = dict(anchor=[2.0, 2.0], shape="cone", size=3, angle=0.0, aperture=53.0, color="red")
 
 
-def test_moving_an_aoe_is_one_step(server, clock):
+def test_changing_an_aoe_is_one_step_and_keeps_its_id(server):
     do(server, "aoe_add", **AOE)
     original = dict(server.aoe_areas[0])
-    clock.now += 60
-    # MapManager moves an AoE by removing it and adding it again
-    do(server, "aoe_remove", id=original["id"])
-    do(server, "aoe_add", **{**AOE, "anchor": [5.0, 5.0]})
+    # The map moves, rotates and hides an AoE with one aoe_update each
+    do(server, "aoe_update", id=original["id"], fields={"anchor": [5.0, 5.0]})
+    assert server.aoe_areas[0]["id"] == original["id"]
 
     events = do(server, "undo")
     assert history_event(events)["label"] == "change AoE"
@@ -274,11 +275,17 @@ def test_moving_an_aoe_is_one_step(server, clock):
     assert server.aoe_areas[0]["anchor"] == [5.0, 5.0]
 
 
-def test_removing_then_later_adding_an_aoe_is_two_steps(server, clock):
+def test_an_aoe_update_that_changes_nothing_is_not_a_step(server):
     do(server, "aoe_add", **AOE)
-    clock.now += 60
+    do(server, "aoe_update", id=server.aoe_areas[0]["id"], fields={"angle": 0.0})
+    do(server, "aoe_update", id=999, fields={"angle": 45.0})  # no such AoE
+    do(server, "undo")  # undoes the add: there was nothing else
+    assert server.aoe_areas == []
+
+
+def test_removing_then_adding_an_aoe_is_two_steps(server):
+    do(server, "aoe_add", **AOE)
     do(server, "aoe_remove", id=server.aoe_areas[0]["id"])
-    clock.now += 60
     do(server, "aoe_add", **{**AOE, "anchor": [5.0, 5.0]})
 
     do(server, "undo")
@@ -406,18 +413,6 @@ def test_a_visible_light_extends_the_explored_tiles(server, tmp_path):
     assert column_set(server, "Alice") == {0, 1, 2}
 
 
-def test_extend_with_lights_needs_the_source_in_sight():
-    grid = [[1] * 12]
-    seen = compute_los(grid, (0, 0), 2)
-    far = [{"pos": [6, 0], "radius": 3}]
-    assert extend_with_lights(set(seen), grid, far) == seen
-    near = [{"pos": [2, 0], "radius": 3}]
-    assert (5, 0) in extend_with_lights(set(seen), grid, near)
-    # a light seen only by another light's glow counts too
-    chained = extend_with_lights(set(seen), grid, near + [{"pos": [5, 0], "radius": 3}])
-    assert (8, 0) in chained
-
-
 # ------------------------------------------------------------ player's map
 
 
@@ -453,6 +448,7 @@ def test_player_map_drops_a_stale_open_door_before_it_leaks_tiles():
     # The player last saw the door at column 4 open; an undo closed it again,
     # which leaves the server with no state for it at all.
     mirror = GameServer(snapshot_interval=0)
+    mirror.map_lit = True
     mirror.combatants.append(Combatant("Alice", 10, pos=[1, 1], is_pc=True))
     grid = [[int(ch) for ch in line] for line in DOOR_HALL.split()]
     mm = MapManager(mirror, "", map_data=grid)

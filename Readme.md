@@ -51,13 +51,16 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 - Token placement, drag-and-drop movement, and zoom (20–120 px per tile)
 - Right-click pan, minimap, and per-tile fog of war
 - Map objects: place furniture and decorations with configurable width × height in tiles
-- Lighting system: place light sources with configurable radius, color, and intensity; light is blocked by walls and travels in straight lines (LOS-aware)
+- Lighting system: place light sources with configurable radius, color, and intensity; light is blocked by walls and travels in straight lines (LOS-aware). A lit area can be seen from beyond a character's sight radius, but only along a clear line: light never shows what is behind a wall
 - **Area of Effect overlays**: place sphere, cone, or line AoEs with configurable size and color; AoE spread is blocked by walls and closed doors (LOS-aware); players can place their own AoEs when permitted by the DM
 
 ### Visibility System
 - **Fog of war**: players only see tiles within their token's line of sight
+- **Dark and lit maps**: a map is dark unless the DM marks it as lit (daylight). On a dark map characters see only what a light falls on — patches of light in a black room — and creatures standing in the dark stay hidden
 - **Sight radius**: the DM sets a default sight radius for everyone, and can give any character its own (e.g. darkvision, a blinded scout)
-- **Invisible** condition: the token is hidden from players unless they have the *See Invisible* condition
+- **Invisible** condition: the token is hidden from players unless they have the *See Invisible* or *True Sight* condition
+- **Darkness**: a zone of magical darkness the DM can place. Characters cannot see into it, through it, or out of it, and it swallows light. The **True Sight** condition sees through it
+- **Magical Light**: a zone of light the DM can place, which Darkness cannot stop. Where the two overlap they cancel each other
 - **Hidden** condition: the token is invisible to all players, regardless of conditions
 
 ### Multiplayer
@@ -323,8 +326,10 @@ They enter this in the **DM address** field of the Player connection dialog. For
 |--------|-----|
 | Add a combatant | Fill in Name, Initiative, HP → **Add New** |
 | Edit a combatant | Click the row → modify fields → **Apply Stats** |
+| Duplicate a combatant | Select the row → **Duplicate** — adds a fresh copy ("Goblin" → "Goblin 2") with the same stats and icon, at full HP, without conditions, waiting to be placed on the map |
 | Delete a combatant | Select the row → **Delete Selected** |
 | Wound / Heal | Select row → enter value → **Wound** or **Heal** |
+| Give temporary hit points | Select row → type the amount in **Temp** → **Apply Stats**. Shown in the table as `12 (+5)`. Damage takes them first; healing never restores them. Clear the field to remove them |
 | Apply a condition | Select row → tick the condition checkbox → optionally set a duration in rounds → **Apply Stats** |
 | Set the sight radius for everyone | **Default sight radius** slider (below the map buttons) |
 | Give a character its own sight radius | Select row → untick **Default** next to **Sight radius** → move the slider (applies immediately; tick **Default** to go back) |
@@ -360,10 +365,13 @@ Conditions with a duration (e.g. Invisible for 2 rounds) expire automatically at
 | Place an object | Toolbar → **Add Object** → pick an image → click a tile |
 | Remove an object | Click the **×** button on the object |
 | Add an AoE | Toolbar → **Add AoE** → pick shape, size, color → click to place (sphere: one click; cone/line: click anchor then click direction) |
+| Cast Darkness | Toolbar → **Add AoE** → pick **Darkness (blocks sight)** at the end of the color list → place it, then click its **eye** button: it takes effect only once shown to the players. Give a character the **True Sight** condition in the tracker to let it see through |
+| Cast Magical Light | Toolbar → **Add AoE** → pick **Magical Light (cancels Darkness)** → place it, then click its **eye** button. It lights its area like a light source. Where it overlaps Darkness the two cancel: those tiles are neither dark nor lit by it, and the rest of the Darkness stays |
 | Move an AoE | Drag the **×** handle at the anchor |
 | Remove an AoE | Click the **×** handle at the anchor |
 | Toggle AoE visibility for players | Click the **eye** button beside the AoE handle |
 | Show/hide map to players | Toolbar → **Show Map** / **Hide Map** |
+| Light the map (daylight) | Tracker → tick **Lit** (next to Show Map). Maps are dark by default: characters see only tiles within a light's radius, so place lights where the players should see. Ticked is daylight: characters see everything within their sight radius |
 | Recenter all players | Toolbar → **Recenter** |
 
 ---
@@ -380,13 +388,13 @@ When you launch DungeonPy and select **Player**, a dialog asks for your characte
 |--------|-----|
 | Move your token | Drag it (only when the DM has enabled movement) |
 | Highlight a tile | Click a floor tile (only when the DM has enabled selection) |
-| Place an AoE | Toolbar → **Add AoE** (only when the DM has enabled AoE placement) |
+| Place an AoE | Toolbar → **Add AoE** (only when the DM has enabled AoE placement). The colors include black, e.g. to mark where you want to cast Darkness; the Darkness zone itself is placed by the DM |
 | Remove your AoE | Click the **×** handle on your own AoE |
 | Measure a distance | Toolbar → **Ruler** → drag from one tile to another. Dragging your token also shows how far it has moved. Only you see your measurements |
 | Toggle chat | Toolbar button in the map window |
 | Quit | **Quit** button in the chat window, or close the map |
 
-You see only the tiles your character can currently see. Tiles you have visited before remain visible but dimmed. Creatures with the **Invisible** condition are hidden unless your character has **See Invisible**; creatures with the **Hidden** condition are never visible on your map.
+You see only the tiles your character can currently see. Tiles you have seen before remain as an almost black memory, and tiles you have never seen are black. On a dark map you see only what a light falls on; the rest of the room stays dark even right next to you. Creatures with the **Invisible** condition are hidden unless your character has **See Invisible** or **True Sight**; creatures with the **Hidden** condition are never visible on your map. A zone of magical **Darkness** shows as solid blackness: you cannot see into it or past it. Standing inside one, your whole map goes black — only the grid, tile highlights and your own token remain — until you step out. The **True Sight** condition sees through it.
 
 ---
 
@@ -481,7 +489,8 @@ Session files are JSON and live in `Savegames/`:
     { "id": 1, "shape": "sphere", "anchor": [6, 4], "size": 3,
       "angle": 0.0, "aperture": 53.0, "color": "red", "owner": null, "hidden": false }
   ],
-  "visibility_radius": 10
+  "visibility_radius": 10,
+  "map_lit": false
 }
 ```
 
