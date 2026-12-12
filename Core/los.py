@@ -24,7 +24,17 @@ Tile opacity rules  (must match draw_map numbering):
   6  trap         — transparent (floor-like)
 """
 
+import math
+
 WALL_BONUS = 4  # extra tiles of radius granted to opaque boundary tiles
+
+# Light spill: within its radius a light also reaches tiles in the shadow of
+# an obstacle, a little.  Each step away from a tile the light reaches gets
+# LIGHT_SPILL_SHARE of that tile's level, for LIGHT_SPILL_STEPS steps (0 = no
+# spill: hard shadows).  It never goes through a wall, a shut door or
+# Darkness, and never beyond the light's radius.
+LIGHT_SPILL_STEPS = 2
+LIGHT_SPILL_SHARE = 0.5
 
 # The eight tiles around one (corners included: a room's corner wall has
 # no floor beside it except diagonally).
@@ -138,6 +148,17 @@ def compute_los(
     return visible
 
 
+def light_level(light: dict, col: int, row: int) -> float:
+    """How well *light* lights tile (col, row), walls aside: 1.0 at the light,
+    falling steadily to 0.0 at its radius.  The levels of several lights add
+    up; a player's map shades a tile by its total (see compute_vision)."""
+    lc, lr = light["pos"]
+    radius = light.get("radius", 4)
+    if radius <= 0:
+        return 0.0
+    return max(0.0, 1.0 - math.hypot(col - lc, row - lr) / radius)
+
+
 def extend_with_lights(
     visible,
     map_grid,
@@ -150,10 +171,14 @@ def extend_with_lights(
     blocked=None,
     light_blocked=None,
     dark_seen=None,
+    levels=None,
 ):
     """
     Add to *visible* the lit tiles that the viewer at *origin* has a clear
     line to, however far away they are.
+
+    A light reaches every tile it has a straight line to within its radius,
+    and spills a little into the shadows beside them (LIGHT_SPILL_STEPS).
 
     Light extends how far one sees, never around what one sees: a tile lit by
     a light source counts only if nothing stands between the viewer and that
@@ -179,6 +204,11 @@ def extend_with_lights(
     viewer sees a light fall on: the lit face of a zone, which shows as
     blackness against the light (only for a viewer the Darkness blocks).
 
+    *levels*, if given, is a dict that receives the light level of each tile
+    in sight: the sum of light_level() over the lights that reach it (it can
+    exceed 1.0).  A tile at the very edge of a light's radius is still seen,
+    with a level of 0.
+
     Mutates and returns *visible*.
     """
     if not map_grid:
@@ -203,27 +233,82 @@ def extend_with_lights(
                 if _clear_line(ox, oy, tile[0], tile[1], is_opaque):
                     dark_seen.add(tile)
         lit -= light_blocked
+        # How well this light lights each tile it reaches: by distance where
+        # it has a straight line, weaker where it only spills into a shadow.
+        level_of = {tile: light_level(light, *tile) for tile in lit}
+        _spill(
+            level_of,
+            light,
+            _opacity(
+                map_grid, *(light_door_states or viewer_doors), light_blocked
+            ),
+            len(map_grid[0]),
+            len(map_grid),
+            light_blocked,
+        )
+        lit = set(level_of)
         lit_walls = []
         for tile in lit:
             if is_opaque(*tile):
                 lit_walls.append(tile)
-            elif tile not in visible and _clear_line(
-                ox, oy, tile[0], tile[1], is_opaque
-            ):
+            elif tile in visible or _clear_line(ox, oy, tile[0], tile[1], is_opaque):
                 visible.add(tile)
+                if levels is not None:
+                    levels[tile] = levels.get(tile, 0.0) + level_of[tile]
         # A wall (or shut door) has two sides, and this light falls on one.
         # It is seen only from that side: when a tile beside it is lit by
         # this same light and in the viewer's sight.  Otherwise a wall lit
         # from the next room would glow in a dark one.
         for tc, tr in lit_walls:
-            if (tc, tr) in visible:
+            if levels is None and (tc, tr) in visible:
                 continue
             for dc, dr in _AROUND:
                 beside = (tc + dc, tr + dr)
                 if beside in lit and beside in visible and not is_opaque(*beside):
                     visible.add((tc, tr))
+                    if levels is not None:
+                        levels[(tc, tr)] = levels.get((tc, tr), 0.0) + level_of[(tc, tr)]
                     break
     return visible
+
+
+def _spill(level_of, light, is_opaque, n_cols, n_rows, unlit=frozenset()):
+    """Let *light* spill into the shadows next to the tiles it reaches.
+
+    *level_of* maps each tile the light reaches to its level, and is extended
+    in place: a tile beside a floor tile the light reaches gets
+    LIGHT_SPILL_SHARE of that tile's level (of the best-lit one), and so on
+    for LIGHT_SPILL_STEPS steps.  Only floor carries the spill further (walls
+    receive it, so that a dimly lit corner still shows its wall); a diagonal
+    step does not squeeze between two walls; nothing spills beyond the
+    light's radius, where it would only lengthen the light.  *is_opaque* is
+    the light's own view of walls, doors and Darkness; tiles in *unlit*
+    (Darkness) never receive any.
+    """
+    lc, lr = light["pos"]
+    radius = light.get("radius", 4)
+    frontier = {t: lvl for t, lvl in level_of.items() if not is_opaque(*t)}
+    for _ in range(LIGHT_SPILL_STEPS):
+        reached = {}
+        for (col, row), level in frontier.items():
+            spilled = level * LIGHT_SPILL_SHARE
+            if spilled <= 0:
+                continue
+            for dc, dr in _AROUND:
+                tile = (col + dc, row + dr)
+                if tile in level_of or tile in unlit:
+                    continue
+                if spilled <= reached.get(tile, 0.0):
+                    continue
+                if not (0 <= tile[0] < n_cols and 0 <= tile[1] < n_rows):
+                    continue
+                if math.hypot(tile[0] - lc, tile[1] - lr) > radius:
+                    continue
+                if dc and dr and is_opaque(col + dc, row) and is_opaque(col, row + dr):
+                    continue  # a closed corner
+                reached[tile] = spilled
+        level_of.update(reached)
+        frontier = {t: lvl for t, lvl in reached.items() if not is_opaque(*t)}
 
 
 def compute_vision(
@@ -237,6 +322,7 @@ def compute_vision(
     light_door_states=None,
     darkness=frozenset(),
     true_sight=False,
+    levels=None,
 ):
     """
     Everything a viewer at *origin* sees: line of sight within *radius*, plus
@@ -256,6 +342,12 @@ def compute_vision(
     nothing at all (``dark_seen`` is then just its own tile).  With or without
     it, Darkness swallows light (see extend_with_lights).
 
+    *levels*, if given, is a dict that receives the light level of every tile
+    in *visible*: 1.0 for what the viewer sees by its own sight (daylight
+    within its radius), otherwise the summed level of the lights reaching it.
+    Only the player's map needs it, to shade tiles; what is seen does not
+    depend on it.
+
     The one entry point shared by the player's map and the server's
     explored-tile record; door states as in extend_with_lights.
     """
@@ -268,6 +360,9 @@ def compute_vision(
     visible = compute_los(map_grid, origin, radius, *doors, blocked=blocked)
     dark_seen = visible & blocked
     visible -= dark_seen
+    if levels is not None:
+        for tile in visible:
+            levels[tile] = 1.0
     extend_with_lights(
         visible,
         map_grid,
@@ -278,6 +373,7 @@ def compute_vision(
         blocked=blocked,
         light_blocked=darkness,
         dark_seen=dark_seen,
+        levels=levels,
     )
     return visible, dark_seen
 

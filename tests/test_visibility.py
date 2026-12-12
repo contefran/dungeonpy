@@ -232,15 +232,16 @@ def test_player_sight_follows_the_map_being_lit_and_darkened():
     assert cols(mm._explored_tiles) == list(range(11))  # remembered
 
 
-def test_minimap_fog_follows_the_map_seen_remembered_never_seen():
+def test_minimap_fog_follows_the_map_seen_shadowed_remembered_never_seen():
     mm = player_map(
-        lit=False, lights=[{"pos": [8, 0], "radius": 1}], explored={(0, 0), (1, 0)}
+        lit=False, lights=[{"pos": [8, 0], "radius": 4}], explored={(0, 0), (1, 0)}
     )
     fog = mm._minimap_fog((12, 1))  # one pixel per tile
     alpha = [fog.get_at((col, 0))[3] for col in range(12)]
-    seen, remembered, never = 0, mm._MEMORY_FOG_ALPHA, 255
-    assert alpha == [remembered] * 2 + [never] * 5 + [seen] * 3 + [never] * 2
-    assert 150 < remembered < 255  # almost black, not black
+    memory, never = mm._MEMORY_FOG_ALPHA, 255
+    # columns:  0       1       2      3      4 (edge) 5 (shadow) 6..10 lit  11
+    assert alpha == [memory, memory, never, never, memory, memory // 2, 0, 0, 0, 0, 0, memory // 2]
+    assert 150 < memory < 255  # almost black, not black
 
 
 def test_remembered_tiles_are_painted_almost_black_and_unseen_ones_black():
@@ -258,3 +259,276 @@ def test_remembered_tiles_are_painted_almost_black_and_unseen_ones_black():
     assert shade[4] == 0  # never seen: black
     assert 0 < shade[0] < 70  # remembered: almost black, but not black
 
+
+
+# ------------------------------------------------ shadow on tiles in sight
+# (baseline near a light, darker towards the edge of its radius)
+
+
+def test_light_level_falls_steadily_from_the_light_to_its_radius():
+    from Core.los import light_level
+
+    light = {"pos": [0, 0], "radius": 10}
+    assert [light_level(light, col, 0) for col in (0, 5, 10, 14)] == [1.0, 0.5, 0.0, 0.0]
+
+
+def test_vision_reports_the_light_level_of_every_tile_in_sight():
+    levels = {}
+    visible, _ = compute_vision(
+        CORRIDOR, (11, 0), 0, [{"pos": [0, 0], "radius": 10}], levels=levels
+    )
+    assert set(levels) == visible
+    assert [round(levels[(col, 0)], 2) for col in (0, 4, 8, 10)] == [1.0, 0.6, 0.2, 0.0]
+    assert (10, 0) in visible  # the edge of the radius is still seen, at level 0
+
+
+def test_the_levels_of_several_lights_add_up():
+    lights = [{"pos": [0, 0], "radius": 10}, {"pos": [10, 0], "radius": 10}]
+    levels = {}
+    compute_vision(CORRIDOR, (5, 0), 0, lights, levels=levels)
+    assert round(levels[(5, 0)], 2) == 1.0  # half from each: together, full light
+    assert round(levels[(0, 0)], 2) == 1.0  # one at its source, the other at its edge
+    assert round(levels[(2, 0)], 2) == 1.0
+
+
+def test_what_a_character_sees_by_its_own_sight_is_fully_lit():
+    levels = {}
+    visible, _ = compute_vision(CORRIDOR, (0, 0), 3, levels=levels)  # a lit map
+    assert levels == {tile: 1.0 for tile in visible}
+
+
+def test_walls_get_a_light_level_too():
+    levels = {}
+    visible, _ = compute_vision(
+        ROOMS, (1, 1), 0, [{"pos": [2, 2], "radius": 4}], levels=levels
+    )
+    assert set(levels) == visible
+    assert round(levels[(2, 0)], 2) == 0.5  # wall, two tiles from the light
+
+
+def shadow_map(baseline_share=0.5):
+    mm = MapManager(GameServer(snapshot_interval=0), "", map_data=CORRIDOR)
+    mm._BASELINE_SHARE = baseline_share
+    return mm
+
+
+def test_no_shadow_in_the_inner_half_then_building_up_to_the_remembered_darkness():
+    mm = shadow_map()
+    # a radius-10 light: level = 1 - distance / 10
+    share = {d: round(mm._shadow_share(1 - d / 10), 2) for d in range(11)}
+    assert [share[d] for d in range(6)] == [0.0] * 6  # baseline out to half
+    assert [share[d] for d in (6, 7, 8, 9, 10)] == [0.1, 0.35, 0.65, 0.9, 1.0]
+    assert mm._shadow_share(1.7) == 0.0  # several lights: still no shadow
+
+
+def test_the_baseline_share_moves_where_the_shadow_starts():
+    assert shadow_map(0.8)._shadow_share(0.3) == 0.0  # still baseline at 70% out
+    assert shadow_map(0.8)._shadow_share(0.1) > 0.0
+    assert shadow_map(0.2)._shadow_share(0.7) > 0.0  # shadow already at 30% out
+    assert shadow_map(0.0)._shadow_share(1.0) == 0.0  # only the light's own tile
+
+
+def test_tiles_in_sight_are_shaded_from_baseline_to_the_remembered_darkness():
+    from Core.map_manager import TOOLBAR_WIDTH
+
+    mm = player_map(
+        lit=False, lights=[{"pos": [0, 0], "radius": 10}], explored={(11, 0)}
+    )
+    mm.tile_size = 10
+    surface = pygame.Surface((120 + TOOLBAR_WIDTH, 10))
+    surface.fill((200, 200, 200))
+    mm._draw_fog(surface)
+    shade = [surface.get_at((col * 10 + 5, 5))[0] for col in range(12)]
+    assert shade[:6] == [200] * 6  # baseline: untouched
+    assert shade[6] > shade[7] > shade[8] > shade[9] > shade[10]  # ever darker
+    assert shade[10] == shade[11]  # the edge is as dark as the remembered tile
+
+
+# ------------------------------------------------ fade at the edge of view
+# (remembered tiles next to the view are drawn between seen and remembered)
+
+
+def edge_map(grid, seen, explored, levels=None, door_states=None):
+    """A player's map with what is in sight and remembered set by hand."""
+    mm = MapManager(GameServer(snapshot_interval=0), "", map_data=grid)
+    mm._player_name = "Alice"
+    mm._current_los = {(col, 0) for col in seen}
+    mm._explored_tiles = {(col, 0) for col in explored}
+    mm._light_levels = {(col, 0): lvl for col, lvl in (levels or {}).items()}
+    mm._player_door_states = dict(door_states or {})
+    return mm
+
+
+def fade_by_col(mm):
+    return {col: alpha for (col, _row), alpha in mm._compute_edge_fade().items()}
+
+
+def test_remembered_tiles_fade_in_over_two_tiles_past_the_edge_of_view():
+    mm = edge_map(CORRIDOR, seen=range(0, 4), explored=range(12))
+    memory = mm._MEMORY_FOG_ALPHA
+    # first tile a third of the way to the remembered darkness, second two
+    # thirds; from the third on, the full fog (not in the fade at all)
+    assert fade_by_col(mm) == {4: memory // 3, 5: memory * 2 // 3}
+
+
+def test_the_fade_never_reaches_an_unexplored_tile():
+    mm = edge_map(CORRIDOR, seen=range(0, 4), explored=range(0, 5))
+    assert set(fade_by_col(mm)) == {4}
+    assert fade_by_col(edge_map(CORRIDOR, seen=range(0, 4), explored=range(0, 4))) == {}
+
+
+def test_the_fade_does_not_pass_through_a_wall_or_a_shut_door():
+    #         col: 0  1  2  3  4  5
+    walled = [[1, 1, 1, 2, 1, 1]]
+    assert fade_by_col(edge_map(walled, seen=range(0, 4), explored=range(6))) == {}
+    doored = [[1, 1, 1, 3, 1, 1]]
+    assert fade_by_col(edge_map(doored, seen=range(0, 4), explored=range(6))) == {}
+    # ... but it does go through a door the player last saw open
+    opened = edge_map(doored, seen=range(0, 3), explored=range(6), door_states={(0, 3): "open"})
+    assert set(fade_by_col(opened)) == {3, 4}
+
+
+def test_the_fade_starts_from_the_shadow_of_the_tile_it_borders():
+    # the last tile in sight is itself half in shadow
+    mm = edge_map(CORRIDOR, seen=range(0, 4), explored=range(12), levels={3: 0.25})
+    memory = mm._MEMORY_FOG_ALPHA
+    edge_shadow = mm._shadow_alpha((3, 0))
+    assert 0 < edge_shadow < memory
+    fade = fade_by_col(mm)
+    assert edge_shadow < fade[4] < fade[5] < memory
+    assert fade[4] == int(edge_shadow + (memory - edge_shadow) / 3)
+
+
+def test_the_fade_can_be_switched_off_or_widened():
+    mm = edge_map(CORRIDOR, seen=range(0, 4), explored=range(12))
+    mm._EDGE_FADE_TILES = 0
+    assert mm._compute_edge_fade() == {}
+    mm._EDGE_FADE_TILES = 4
+    assert sorted(fade_by_col(mm)) == [4, 5, 6, 7]
+
+
+def test_the_edge_of_view_is_drawn_as_a_fade_not_a_step():
+    from Core.map_manager import TOOLBAR_WIDTH
+
+    mirror = GameServer(snapshot_interval=0)
+    mirror.map_lit = True
+    mirror.visibility_radius = 3
+    mirror.combatants.append(Combatant("Alice", 10, pos=[0, 0], is_pc=True))
+    mirror.combatants.append(Combatant("Wraith", 5, pos=[4, 0]))  # in the fade
+    mm = MapManager(mirror, "", map_data=CORRIDOR)
+    mm._player_name = "Alice"
+    mm._explored_tiles = {(col, 0) for col in range(9)}
+    mm._update_los()
+    assert cols(mm._current_los) == [0, 1, 2, 3]  # what is seen has not changed
+    assert (4, 0) not in mm._current_los  # so the Wraith there is still hidden
+
+    mm.tile_size = 10
+    surface = pygame.Surface((120 + TOOLBAR_WIDTH, 10))
+    surface.fill((200, 200, 200))
+    mm._draw_fog(surface)
+    shade = [surface.get_at((col * 10 + 5, 5))[0] for col in range(12)]
+    assert shade[3] == 200  # in sight
+    assert shade[3] > shade[4] > shade[5] > shade[6]  # fading out
+    assert shade[6] == shade[8]  # the remembered darkness
+    assert shade[9] == 0  # never seen: black, no fade into it
+
+
+# -------------------------------------------------------------- light spill
+# (within its radius a light reaches a little into the shadows it casts)
+
+# A lit corridor along row 1 with a side pocket going down from column 3.
+# The light at the west end has no straight line into the pocket.
+#          col: 0  1  2  3  4
+POCKET = [
+    [2, 2, 2, 2, 2],
+    [1, 1, 1, 1, 1],
+    [2, 2, 2, 1, 2],
+    [2, 2, 2, 1, 2],
+    [2, 2, 2, 1, 2],
+    [2, 2, 2, 2, 2],
+]
+WEST_LIGHT = {"pos": [0, 1], "radius": 6}
+
+
+def pocket_levels(viewer=(3, 4), light=WEST_LIGHT, **kwargs):
+    levels = {}
+    visible, _ = compute_vision(POCKET, viewer, 0, [light], levels=levels, **kwargs)
+    return visible, levels
+
+
+def test_the_light_has_no_straight_line_into_the_pocket():
+    from Core.los import compute_los
+
+    straight = compute_los(POCKET, WEST_LIGHT["pos"], WEST_LIGHT["radius"])
+    assert (3, 1) in straight and (3, 2) not in straight
+
+
+def test_light_spills_two_steps_into_a_shadow_halving_each_time():
+    visible, levels = pocket_levels()
+    # (3, 2) is beside (2, 1), the best-lit corridor tile next to it: level 2/3
+    assert round(levels[(3, 2)], 3) == round((1 - 2 / 6) * 0.5, 3)
+    assert round(levels[(3, 3)], 3) == round((1 - 2 / 6) * 0.25, 3)
+    assert (3, 2) in visible and (3, 3) in visible  # dimly lit, so seen
+    assert (3, 4) not in visible  # a third step: the dark, even underfoot
+
+
+def test_spill_can_be_switched_off(monkeypatch):
+    from Core import los
+
+    monkeypatch.setattr(los, "LIGHT_SPILL_STEPS", 0)
+    visible, _ = pocket_levels()
+    assert (3, 2) not in visible and (3, 1) in visible
+
+
+def test_spill_does_not_lengthen_a_light():
+    # radius 2: the pocket's second tile is beyond the light's radius
+    visible, levels = pocket_levels(light={"pos": [2, 1], "radius": 2})
+    assert (3, 2) in visible  # 1.4 tiles away: inside the radius
+    assert (3, 3) not in visible  # 2.2 tiles away: outside it
+    # and along the open corridor nothing is added past the radius
+    corridor, _ = compute_vision(CORRIDOR, (11, 0), 0, [{"pos": [0, 0], "radius": 3}])
+    assert cols(corridor) == [0, 1, 2, 3]
+
+
+def test_spill_does_not_go_through_a_wall_or_a_shut_door():
+    visible, _ = compute_vision(ROOMS, (6, 2), 0, [{"pos": [2, 2], "radius": 6}])
+    assert visible == set()  # the next room, door shut: still dark
+
+
+def test_spill_does_not_squeeze_through_a_closed_corner():
+    from Core.los import _spill
+
+    # One lit tile at (1, 1); walls to its east and south close the corner
+    # towards (2, 2).
+    walls = {(2, 1), (1, 2)}
+    level_of = {(1, 1): 1.0}
+    _spill(level_of, {"pos": [1, 1], "radius": 6}, lambda c, r: (c, r) in walls, 4, 4)
+    assert (2, 2) not in level_of
+    assert level_of[(0, 0)] == 0.5  # an open diagonal is fine
+
+    # On a single row: a wall takes the light but does not pass it on.
+    strip = {(0, 0): 1.0}
+    _spill(strip, {"pos": [0, 0], "radius": 6}, lambda c, r: (c, r) == (1, 0), 4, 1)
+    assert strip == {(0, 0): 1.0, (1, 0): 0.5}
+
+
+def test_the_wall_of_a_dimly_lit_corner_shows():
+    visible, _ = pocket_levels(viewer=(3, 3))
+    assert (2, 2) in visible and (4, 2) in visible  # the pocket's walls
+
+
+def test_server_records_what_a_character_sees_by_spilled_light(tmp_path):
+    srv = GameServer(snapshot_interval=0)
+    map_file = tmp_path / "pocket.txt"
+    map_file.write_text("\n".join("".join(map(str, row)) for row in POCKET) + "\n")
+    srv.process_intent({"action": "load_map", "path": str(map_file)})
+    srv.process_intent(
+        {
+            "action": "add_combatant",
+            "combatant": {"name": "Alice", "initiative": 10, "is_pc": True},
+        }
+    )
+    srv.process_intent({"action": "add_light_source", "pos": [0, 1], "radius": 6, "color": "warm"})
+    srv.process_intent({"action": "place_token", "name": "Alice", "pos": [3, 4]})
+    assert {(3, 2), (3, 3)} <= srv.explored_tiles["Alice"]
+    assert (3, 4) not in srv.explored_tiles["Alice"]
