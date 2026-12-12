@@ -258,13 +258,12 @@ def test_an_identity_claimed_after_a_step_survives_its_undo(server):
 AOE = dict(anchor=[2.0, 2.0], shape="cone", size=3, angle=0.0, aperture=53.0, color="red")
 
 
-def test_moving_an_aoe_is_one_step(server, clock):
+def test_changing_an_aoe_is_one_step_and_keeps_its_id(server):
     do(server, "aoe_add", **AOE)
     original = dict(server.aoe_areas[0])
-    clock.now += 60
-    # MapManager moves an AoE by removing it and adding it again
-    do(server, "aoe_remove", id=original["id"])
-    do(server, "aoe_add", **{**AOE, "anchor": [5.0, 5.0]})
+    # The map moves, rotates and hides an AoE with one aoe_update each
+    do(server, "aoe_update", id=original["id"], fields={"anchor": [5.0, 5.0]})
+    assert server.aoe_areas[0]["id"] == original["id"]
 
     events = do(server, "undo")
     assert history_event(events)["label"] == "change AoE"
@@ -273,11 +272,17 @@ def test_moving_an_aoe_is_one_step(server, clock):
     assert server.aoe_areas[0]["anchor"] == [5.0, 5.0]
 
 
-def test_removing_then_later_adding_an_aoe_is_two_steps(server, clock):
+def test_an_aoe_update_that_changes_nothing_is_not_a_step(server):
     do(server, "aoe_add", **AOE)
-    clock.now += 60
+    do(server, "aoe_update", id=server.aoe_areas[0]["id"], fields={"angle": 0.0})
+    do(server, "aoe_update", id=999, fields={"angle": 45.0})  # no such AoE
+    do(server, "undo")  # undoes the add: there was nothing else
+    assert server.aoe_areas == []
+
+
+def test_removing_then_adding_an_aoe_is_two_steps(server):
+    do(server, "aoe_add", **AOE)
     do(server, "aoe_remove", id=server.aoe_areas[0]["id"])
-    clock.now += 60
     do(server, "aoe_add", **{**AOE, "anchor": [5.0, 5.0]})
 
     do(server, "undo")

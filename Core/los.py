@@ -34,6 +34,7 @@ def compute_los(
     door_states=None,
     iron_door_states=None,
     secret_door_states=None,
+    blocked=None,
 ):
     """
     Return a set of (col, row) tiles visible from *pos* within *radius*.
@@ -48,6 +49,10 @@ def compute_los(
         Maximum sight distance in tiles (floor tiles beyond this are hidden).
     door_states / iron_door_states / secret_door_states : dict | None
         {(row, col): "open"|"closed"} — current door states.
+    blocked : set | None
+        Extra (col, row) tiles that stop sight like a wall, whatever their
+        type (magical Darkness).  As with a wall, the first one a line meets
+        is in the result; nothing behind it is.
     """
     if not map_grid or radius <= 0:
         return set()
@@ -55,7 +60,9 @@ def compute_los(
     n_rows = len(map_grid)
     n_cols = len(map_grid[0]) if n_rows else 0
     ox, oy = pos
-    is_opaque = _opacity(map_grid, door_states, iron_door_states, secret_door_states)
+    is_opaque = _opacity(
+        map_grid, door_states, iron_door_states, secret_door_states, blocked
+    )
 
     # ------------------------------------------------------------------
     # Pass 1: standard Bresenham LOS within normal radius
@@ -134,6 +141,8 @@ def extend_with_lights(
     iron_door_states=None,
     secret_door_states=None,
     light_door_states=None,
+    blocked=None,
+    light_blocked=None,
 ):
     """
     Add to *visible* the lit tiles that the viewer at *origin* has a clear
@@ -153,21 +162,32 @@ def extend_with_lights(
     lines against the doors as it last saw them, and the lights against the
     true states.)
 
-    The single rule shared by the player's map and the server's explored-tile
-    record.  Mutates and returns *visible*.
+    *blocked* are tiles that stop the viewer's lines (see compute_los).
+    *light_blocked* are tiles that swallow light: a source standing on one
+    lights nothing, no light passes through them, and they are never lit.
+    Both are magical Darkness; they differ only for a viewer who sees through
+    it, whose lines are not blocked while the light still is.
+
+    Mutates and returns *visible*.
     """
     if not map_grid:
         return visible
     viewer_doors = (door_states, iron_door_states, secret_door_states)
-    is_opaque = _opacity(map_grid, *viewer_doors)
+    is_opaque = _opacity(map_grid, *viewer_doors, blocked)
+    light_blocked = light_blocked or frozenset()
     ox, oy = origin
     for light in light_sources:
         lpos = light.get("pos")
-        if not lpos:
+        if not lpos or (lpos[0], lpos[1]) in light_blocked:
             continue
         lit = compute_los(
-            map_grid, lpos, light.get("radius", 4), *(light_door_states or viewer_doors)
+            map_grid,
+            lpos,
+            light.get("radius", 4),
+            *(light_door_states or viewer_doors),
+            blocked=light_blocked,
         )
+        lit -= light_blocked
         clipped_walls = []
         for tile in lit:
             if tile in visible:
@@ -184,19 +204,81 @@ def extend_with_lights(
     return visible
 
 
-def _opacity(map_grid, door_states=None, iron_door_states=None, secret_door_states=None):
+def compute_vision(
+    map_grid,
+    origin,
+    radius,
+    light_sources=(),
+    door_states=None,
+    iron_door_states=None,
+    secret_door_states=None,
+    light_door_states=None,
+    darkness=frozenset(),
+    true_sight=False,
+):
+    """
+    Everything a viewer at *origin* sees: line of sight within *radius*, plus
+    lit tiles in line beyond it, minus what magical Darkness hides.
+
+    Returns ``(visible, dark_seen)``:
+      visible   — tiles in sight.  Never a Darkness tile, unless *true_sight*.
+      dark_seen — Darkness tiles the viewer is looking at: the face of a zone
+                  (shown as blackness, their content hidden).  Empty with
+                  *true_sight*.
+
+    *darkness* is the set of tiles under a Darkness zone in effect.  Without
+    *true_sight* it blocks sight like a wall, and a viewer standing in it sees
+    nothing at all (``dark_seen`` is then just its own tile).  With or without
+    it, Darkness swallows light (see extend_with_lights).
+
+    The one entry point shared by the player's map and the server's
+    explored-tile record; door states as in extend_with_lights.
+    """
+    origin = (origin[0], origin[1])
+    darkness = darkness or frozenset()
+    blocked = frozenset() if true_sight else darkness
+    if origin in blocked:
+        return set(), {origin}
+    doors = (door_states, iron_door_states, secret_door_states)
+    visible = compute_los(map_grid, origin, radius, *doors, blocked=blocked)
+    extend_with_lights(
+        visible,
+        map_grid,
+        origin,
+        light_sources,
+        *doors,
+        light_door_states=light_door_states,
+        blocked=blocked,
+        light_blocked=darkness,
+    )
+    dark_seen = visible & blocked
+    visible -= dark_seen
+    return visible, dark_seen
+
+
+def _opacity(
+    map_grid,
+    door_states=None,
+    iron_door_states=None,
+    secret_door_states=None,
+    blocked=None,
+):
     """Return ``is_opaque(col, row)`` for *map_grid* with the given door states.
 
     Outside the map, void and walls block sight; floor and traps never do;
-    a door blocks it unless its state is "open" (no state = closed).
+    a door blocks it unless its state is "open" (no state = closed).  Tiles
+    in *blocked* block it whatever they are.
     """
     n_rows = len(map_grid)
     n_cols = len(map_grid[0]) if n_rows else 0
     ds = door_states or {}
     ids = iron_door_states or {}
     sds = secret_door_states or {}
+    blocked = blocked or frozenset()
 
     def is_opaque(c, r):
+        if (c, r) in blocked:
+            return True
         if not (0 <= r < n_rows and 0 <= c < n_cols):
             return True
         t = map_grid[r][c]

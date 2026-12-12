@@ -279,6 +279,13 @@ class PlayerClient:
             if aoe:
                 self.server.aoe_areas.append(aoe)
 
+        elif action == "aoe_updated":
+            aoe = event.get("aoe")
+            if aoe:
+                self.server.aoe_areas = [
+                    aoe if a["id"] == aoe["id"] else a for a in self.server.aoe_areas
+                ]
+
         elif action == "aoe_removed":
             aoe_id = event.get("id")
             self.server.aoe_areas = [

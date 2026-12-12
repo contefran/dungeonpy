@@ -8,6 +8,10 @@ a single mutation is visible to both components immediately.
 """
 
 
+# Condition that lets a combatant see through magical Darkness and see
+# Invisible (not Hidden) creatures.
+TRUE_SIGHT = "True Sight"
+
 SIGHT_RADIUS_MIN = 1
 SIGHT_RADIUS_MAX = 30
 

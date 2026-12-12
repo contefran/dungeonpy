@@ -194,13 +194,13 @@ def sighted_player(monkeypatch):
     m = MapManager(server, "", map_data=[[1, 1, 1, 3, 1, 1, 1, 1]])
     m._player_name = "Alice"
     calls = []
-    real = map_manager.compute_los
+    real = map_manager.compute_vision
 
     def counting(*args, **kwargs):
         calls.append(args[1])
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(map_manager, "compute_los", counting)
+    monkeypatch.setattr(map_manager, "compute_vision", counting)
     return m, server, calls
 
 

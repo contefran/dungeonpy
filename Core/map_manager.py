@@ -2,7 +2,10 @@ import pygame
 import os
 import struct
 from Core.log_utils import log_msg
-from Core.los import compute_los, extend_with_lights, _clear_line as _los_clear_line
+from Core.aoe import AOE_COLOR_NAMES, DARKNESS, aoe_tiles as _aoe_tiles, darkness_zones
+from Core.aoe import darkness_signature, is_active_darkness
+from Core.combatant import TRUE_SIGHT
+from Core.los import compute_los, compute_vision
 from Core.dice_mat import DiceMat, draw_toolbar_icon as _draw_dice_icon
 from Core.ruler import draw_measurement, grid_distance_feet
 import math
@@ -40,89 +43,6 @@ def _resolve_color(color: str, default: tuple = DM_COLOR) -> tuple:
     return _ALL_COLORS.get(color, default)
 
 TOOLBAR_WIDTH = 112  # pixel width of the right-side tool panel (two columns)
-
-
-def _aoe_tiles(
-    aoe: dict,
-    grid_rows: int,
-    grid_cols: int,
-    map_data=None,
-    door_states=None,
-    iron_door_states=None,
-    secret_door_states=None,
-) -> set:
-    """Return floor tiles covered by *aoe*, respecting LOS from the anchor.
-    Walls and void tiles are never included; closed doors block the effect."""
-    ac, ar = aoe["anchor"]
-    size = aoe["size"]
-    shape = aoe["shape"]
-    angle = aoe.get("angle", 0)
-    half_ap = aoe.get("aperture", 53) / 2
-
-    # Integer anchor tile used as LOS origin
-    origin_c, origin_r = int(ac), int(ar)
-
-    ds = door_states or {}
-    ids = iron_door_states or {}
-    sds = secret_door_states or {}
-
-    def _is_opaque(c, r):
-        if map_data is None:
-            return False
-        if not (0 <= r < grid_rows and 0 <= c < grid_cols):
-            return True
-        t = map_data[r][c]
-        if t in (1, 6, 16):
-            return False  # floor, trap, grass — transparent
-        if t == 0:
-            return True  # void
-        if t == 2:
-            return True  # wall
-        if t == 3:
-            return ds.get((r, c), "closed") != "open"
-        if t == 4:
-            return ids.get((r, c), "closed") != "open"
-        if t == 5:
-            return sds.get((r, c), "closed") != "open"
-        return False
-
-    tiles = set()
-    for r in range(grid_rows):
-        for c in range(grid_cols):
-            # Only floor-like tiles are affected
-            if map_data is not None and map_data[r][c] not in (1, 6, 16):
-                continue
-            dc = c - ac + 0.5  # vector from anchor to tile centre
-            dr = r - ar + 0.5
-            dist = math.sqrt(dc * dc + dr * dr)
-
-            # Geometric shape test
-            in_shape = False
-            if shape == "sphere":
-                in_shape = dist <= size + 0.5
-            elif shape == "cone":
-                if dist <= size + 0.5:
-                    ta = math.degrees(math.atan2(dr, dc))
-                    diff = (ta - angle + 180) % 360 - 180
-                    in_shape = abs(diff) <= half_ap
-            elif shape == "line":
-                dx_ = math.cos(math.radians(angle))
-                dy_ = math.sin(math.radians(angle))
-                proj = dc * dx_ + dr * dy_
-                perp = abs(dc * (-dy_) + dr * dx_)
-                in_shape = 0 <= proj <= size + 0.5 and perp <= 0.5
-
-            if not in_shape:
-                continue
-
-            # LOS test: effect can only reach tiles with an unobstructed path
-            if map_data is not None and not _los_clear_line(
-                origin_c, origin_r, c, r, _is_opaque
-            ):
-                continue
-
-            tiles.add((c, r))
-    return tiles
 
 
 def _aoe_remove_rect(aoe: dict, ts: int, ox: int, oy: int) -> "pygame.Rect":
@@ -277,6 +197,17 @@ class MapManager:
         self._pending_forget: list = []
         # What the current LOS set was computed from; None = compute it again.
         self._los_signature: tuple | None = None
+        # Darkness zones in effect: tile set per zone, their union, and what
+        # they were computed from (see _darkness_now()).
+        self._darkness_key: tuple | None = None
+        self._darkness_zones: list = []
+        self._darkness_all: frozenset = frozenset()
+        # Player without True Sight: tiles to paint as solid darkness — every
+        # tile of each zone the player is looking at (or standing in).
+        self._dark_shown: set = set()
+        # Player without True Sight standing in Darkness: sees nothing, and
+        # cannot tell how far the darkness reaches — the whole map goes black.
+        self._blind: bool = False
         # Transient status line: (text, time.monotonic() when it expires)
         self._flash: tuple | None = None
         self._chat_unread: bool = False  # unread message arrived while chat closed
@@ -459,6 +390,7 @@ class MapManager:
         self.draw_aoes(screen)
         if self._player_name:
             self._draw_fog(screen)
+            self._draw_darkness(screen)
         self.draw_grid(screen)
         self._draw_highlights(screen)
         mx, my = pygame.mouse.get_pos()
@@ -766,8 +698,22 @@ class MapManager:
     # AoE picker
     # ------------------------------------------------------------------
 
-    _AOE_COLORS = PLAYER_COLORS
+    # Plain AoE colours, plus the Darkness zone (which is not just a colour:
+    # see Core/aoe.py).  Black and Darkness are drawn denser than the rest;
+    # this is how the DM, and a player with True Sight, see a Darkness zone.
+    _AOE_COLORS = {**PLAYER_COLORS, "black": (0, 0, 0), DARKNESS: (26, 10, 48)}
     _AOE_ALPHA = 55
+    _AOE_ALPHAS = {"black": 120, DARKNESS: 170}
+    # Darkness as a player without True Sight sees it: solid, and not quite
+    # the pure black of unexplored fog.
+    _DARKNESS_SOLID = (10, 4, 18)
+
+    def _aoe_picker_colors(self) -> tuple:
+        """What the AoE picker offers: the plain colours for everyone, and
+        the Darkness zone for the DM only."""
+        if self._player_name is None:
+            return AOE_COLOR_NAMES + (DARKNESS,)
+        return AOE_COLOR_NAMES
 
     def _run_aoe_picker_subprocess(self) -> dict | None:
         """Blocking: ask shape/size/aperture/color via subprocess tkinter.
@@ -776,22 +722,12 @@ class MapManager:
         import sys
 
         _shapes = ("sphere", "cone", "line")
-        _colors = (
-            "red",
-            "orange",
-            "amber",
-            "lime",
-            "green",
-            "teal",
-            "sky",
-            "blue",
-            "purple",
-            "pink",
-        )
+        _colors = self._aoe_picker_colors()
+        _color_arg = ",".join(_colors)
         if getattr(sys, "frozen", False):
             try:
                 result = subprocess.run(
-                    [sys.executable, "--_picker", "aoe"],
+                    [sys.executable, "--_picker", "aoe", _color_arg],
                     capture_output=True,
                     text=True,
                     timeout=300,
@@ -840,8 +776,10 @@ class MapManager:
             "    else:\n"
             "        ap_lbl.grid_remove(); ap_spin.grid_remove()\n"
             "tk.Label(root,text='Color:',font=('Arial',10,'bold')).grid(row=6,column=0,columnspan=2,sticky='w',padx=14,pady=(10,2))\n"
-            "for i,c in enumerate(('red','orange','amber','lime','green','teal','sky','blue','purple','pink')):\n"
-            "    tk.Radiobutton(root,text=c,variable=color_var,value=c).grid(row=7+i,column=0,columnspan=2,sticky='w',padx=28)\n"
+            "colors=sys.argv[1].split(',')\n"
+            "for i,c in enumerate(colors):\n"
+            "    label='Darkness (blocks sight)' if c=='darkness' else c\n"
+            "    tk.Radiobutton(root,text=label,variable=color_var,value=c).grid(row=7+i,column=0,columnspan=2,sticky='w',padx=28)\n"
             "result=[]\n"
             "def _ok():\n"
             "    try: sz=max(1,min(30,int(size_var.get())))\n"
@@ -852,7 +790,7 @@ class MapManager:
             "        except: ap=53.0\n"
             "    result.append(shape_var.get()); result.append(sz); result.append(ap); result.append(color_var.get())\n"
             "    root.destroy()\n"
-            "tk.Button(root,text='Place',width=10,command=_ok).grid(row=17,column=0,columnspan=2,pady=(10,12))\n"
+            "tk.Button(root,text='Place',width=10,command=_ok).grid(row=7+len(colors),column=0,columnspan=2,pady=(10,12))\n"
             "root.bind('<Return>',lambda e:_ok())\n"
             "root.mainloop()\n"
             "if not result: sys.exit(0)\n"
@@ -860,7 +798,7 @@ class MapManager:
         )
         try:
             result = subprocess.run(
-                [sys.executable, "-c", script],
+                [sys.executable, "-c", script, _color_arg],
                 capture_output=True,
                 text=True,
                 timeout=300,
@@ -929,6 +867,7 @@ class MapManager:
         tile_surf = pygame.Surface((ts, ts), pygame.SRCALPHA)
         col0, col1, row0, row1 = self._visible_tiles(screen)
         in_sight = self._current_los if self._player_name else None
+        darkness = self._darkness_now()  # swallows light: for the DM's view too
         for ls in self.server.light_sources:
             pos = ls.get("pos")
             radius = ls.get("radius", 4)
@@ -937,6 +876,8 @@ class MapManager:
             if pos is None:
                 continue
             lc, lr = pos
+            if (lc, lr) in darkness:
+                continue  # a light inside Darkness lights nothing
             if (
                 lc + radius < col0
                 or lc - radius >= col1
@@ -953,8 +894,11 @@ class MapManager:
                 self.server.door_states,
                 self.server.iron_door_states,
                 self.server.secret_door_states,
+                blocked=darkness,
             )
             for tc, tr in lit_tiles:
+                if (tc, tr) in darkness:
+                    continue
                 # Skip tiles off screen and non-floor tiles (walls, voids)
                 if not (row0 <= tr < row1 and col0 <= tc < col1):
                     continue
@@ -994,9 +938,14 @@ class MapManager:
         ox, oy = self.offset_x, self.offset_y
         is_dm = self._player_name is None
 
-        def _paint(aoe_dict, alpha_override=None):
-            rgb = self._AOE_COLORS.get(aoe_dict.get("color", "red"), (220, 40, 40))
-            alpha = alpha_override if alpha_override is not None else self._AOE_ALPHA
+        sees_darkness = self._sees_through_darkness()
+
+        def _paint(aoe_dict):
+            color = aoe_dict.get("color", "red")
+            rgb = self._AOE_COLORS.get(color, (220, 40, 40))
+            alpha = self._AOE_ALPHAS.get(color, self._AOE_ALPHA)
+            if aoe_dict.get("hidden", False):
+                alpha //= 2  # not shown to the players yet
             surf = pygame.Surface((ts, ts), pygame.SRCALPHA)
             surf.fill((*rgb, alpha))
             for c, r in _aoe_tiles(
@@ -1020,7 +969,9 @@ class MapManager:
             hidden = aoe.get("hidden", False)
             if hidden and not is_dm and aoe.get("owner") != self._player_name:
                 continue  # hidden AoEs invisible to players who don't own them
-            _paint(aoe, alpha_override=self._AOE_ALPHA // 2 if hidden else None)
+            if is_active_darkness(aoe) and not sees_darkness:
+                continue  # shown as solid blackness instead: _draw_darkness()
+            _paint(aoe)
 
         if self._dragging_aoe is not None and self._dragging_aoe_committed:
             _paint(dict(self._dragging_aoe, anchor=list(self._dragging_aoe_anchor)))
@@ -1861,6 +1812,67 @@ class MapManager:
                 for c, r in tiles:
                     memory.pop((r, c), None)
 
+    def _darkness_now(self) -> frozenset:
+        """Tiles under a Darkness zone in effect.  Recomputed only when a
+        zone or a door changes; also refreshes ``_darkness_zones``."""
+        key = (
+            id(self.map_data),
+            darkness_signature(self.server.aoe_areas),
+            tuple(sorted(self.server.door_states.items())),
+            tuple(sorted(self.server.iron_door_states.items())),
+            tuple(sorted(self.server.secret_door_states.items())),
+        )
+        if key != self._darkness_key:
+            self._darkness_zones = darkness_zones(
+                self.server.aoe_areas,
+                self.map_data,
+                self.server.door_states,
+                self.server.iron_door_states,
+                self.server.secret_door_states,
+            )
+            self._darkness_all = frozenset().union(*self._darkness_zones)
+            self._darkness_key = key
+        return self._darkness_all
+
+    def _sees_through_darkness(self) -> bool:
+        """The DM always does; a player only with the True Sight condition."""
+        if self._player_name is None:
+            return True
+        me = next(
+            (c for c in self.server.combatants if c.name == self._player_name), None
+        )
+        return bool(me) and TRUE_SIGHT in me.conditions
+
+    def _draw_darkness(self, screen):
+        """Paint the Darkness zones a player without True Sight is looking at
+        as solid blackness, over the fog: nothing in them can be seen.
+
+        A player standing in Darkness gets the whole map painted instead:
+        from inside there is no telling where the darkness ends, nor any
+        sight of what was remembered.  The grid, tile highlights and the
+        player's own token are drawn afterwards and stay visible."""
+        col0, col1, row0, row1 = self._visible_tiles(screen)
+        ts = self.tile_size
+        if self._blind:
+            pygame.draw.rect(
+                screen,
+                self._DARKNESS_SOLID,
+                (
+                    col0 * ts + self.offset_x,
+                    row0 * ts + self.offset_y,
+                    (col1 - col0) * ts,
+                    (row1 - row0) * ts,
+                ),
+            )
+            return
+        for col, row in self._dark_shown:
+            if col0 <= col < col1 and row0 <= row < row1:
+                pygame.draw.rect(
+                    screen,
+                    self._DARKNESS_SOLID,
+                    (col * ts + self.offset_x, row * ts + self.offset_y, ts, ts),
+                )
+
     def _learn_door_states(self, tiles) -> bool:
         """Remember the true state of every door on *tiles* (the tiles in
         sight).  A door the server holds no state for is closed, so its entry
@@ -1888,6 +1900,8 @@ class MapManager:
         self._apply_forgotten_tiles()
         if not self.map_data or not self._player_name:
             self._current_los = set()
+            self._dark_shown = set()
+            self._blind = False
             self._los_signature = None
             return
         token = next(
@@ -1900,11 +1914,16 @@ class MapManager:
         )
         if not token:
             self._current_los = set()
+            self._dark_shown = set()
+            self._blind = False
             self._los_signature = None
             return
         # LOS origin = centre tile of the footprint
         s = token.size
         los_origin = [token.pos[0] + s // 2, token.pos[1] + s // 2]
+
+        darkness = self._darkness_now()
+        true_sight = TRUE_SIGHT in token.conditions
 
         # Sight only changes when one of these does; this runs every frame,
         # so everything below is skipped while they stay the same.
@@ -1920,42 +1939,42 @@ class MapManager:
                 for ls in self.server.light_sources
                 if ls.get("pos")
             ),
+            self._darkness_key,
+            true_sight,
         )
         if signature == self._los_signature:
             return
-        # Sight is gated by the door states this player last saw.  Seeing a
-        # door updates that memory, which can change what is in sight (a door
-        # remembered open that is now shut), so repeat until nothing changes:
-        # a stale memory must never leak tiles into the explored set.
+        # Sight is gated by the door states this player last saw (the lights'
+        # spread follows the true ones).  Seeing a door updates that memory,
+        # which can change what is in sight (a door remembered open that is
+        # now shut), so repeat until nothing changes: a stale memory must
+        # never leak tiles into the explored set.
         for _ in range(8):
-            los = compute_los(
+            los, dark_seen = compute_vision(
                 self.map_data,
                 los_origin,
                 self.server.sight_radius_for(token),
+                self.server.light_sources,
                 self._player_door_states,
                 self._player_iron_door_states,
                 self._player_secret_door_states,
+                light_door_states=(
+                    self.server.door_states,
+                    self.server.iron_door_states,
+                    self.server.secret_door_states,
+                ),
+                darkness=darkness,
+                true_sight=true_sight,
             )
             if not self._learn_door_states(los):
                 break
         self._current_los = los
-        # Layer 2: lit tiles are visible beyond the sight radius, but only
-        # those the player has a clear line to (through the doors as last
-        # seen).  How far each light spreads follows the true door states.
-        extend_with_lights(
-            self._current_los,
-            self.map_data,
-            los_origin,
-            self.server.light_sources,
-            self._player_door_states,
-            self._player_iron_door_states,
-            self._player_secret_door_states,
-            light_door_states=(
-                self.server.door_states,
-                self.server.iron_door_states,
-                self.server.secret_door_states,
-            ),
-        )
+        self._blind = not true_sight and tuple(los_origin) in darkness
+        # A zone the player is looking at is painted whole.
+        self._dark_shown = set()
+        for zone in self._darkness_zones:
+            if zone & dark_seen:
+                self._dark_shown |= zone
 
         # Accumulate into local explored set (server is authoritative but this keeps
         # rendering smooth without waiting for the server round-trip)
@@ -2167,7 +2186,10 @@ class MapManager:
                         ),
                         None,
                     )
-                    if viewer and "See-invisible" in viewer.conditions:
+                    if viewer and (
+                        "See-invisible" in viewer.conditions
+                        or TRUE_SIGHT in viewer.conditions
+                    ):
                         show_faded = True  # player with see-invis: show faded
                     else:
                         continue  # ordinary player: fully hidden
@@ -2377,6 +2399,8 @@ class MapManager:
                     fog_px.set_at((c, r), (0, 0, 0, 0))
             fog_surf = pygame.transform.scale(fog_px, (rect.width, rect.height))
             screen.blit(fog_surf, rect.topleft)
+            if self._blind:
+                pygame.draw.rect(screen, self._DARKNESS_SOLID, rect)
 
         # Viewport rectangle
         rows = len(self.map_data)
@@ -2509,41 +2533,29 @@ class MapManager:
                         self._ruler_start = None
                         if self._rotating_aoe is not None:
                             if self._rotating_aoe_committed:
-                                p = self._rotating_aoe
-                                self._submit({"action": "aoe_remove", "id": p["id"]})
                                 self._submit(
                                     {
-                                        "action": "aoe_add",
-                                        "anchor": p["anchor"],
-                                        "shape": p["shape"],
-                                        "size": p["size"],
-                                        "angle": round(self._rotating_aoe_angle, 2),
-                                        "aperture": p["aperture"],
-                                        "color": p["color"],
-                                        "owner": p.get("owner"),
-                                        "hidden": p.get("hidden", False),
+                                        "action": "aoe_update",
+                                        "id": self._rotating_aoe["id"],
+                                        "fields": {
+                                            "angle": round(self._rotating_aoe_angle, 2)
+                                        },
                                     }
                                 )
                             self._rotating_aoe = None
                             self._rotating_aoe_committed = False
                         elif self._dragging_aoe is not None:
                             if self._dragging_aoe_committed:
-                                p = self._dragging_aoe
-                                self._submit({"action": "aoe_remove", "id": p["id"]})
                                 self._submit(
                                     {
-                                        "action": "aoe_add",
-                                        "anchor": [
-                                            round(v, 3)
-                                            for v in self._dragging_aoe_anchor
-                                        ],
-                                        "shape": p["shape"],
-                                        "size": p["size"],
-                                        "angle": p["angle"],
-                                        "aperture": p["aperture"],
-                                        "color": p["color"],
-                                        "owner": p.get("owner"),
-                                        "hidden": p.get("hidden", False),
+                                        "action": "aoe_update",
+                                        "id": self._dragging_aoe["id"],
+                                        "fields": {
+                                            "anchor": [
+                                                round(v, 3)
+                                                for v in self._dragging_aoe_anchor
+                                            ]
+                                        },
                                     }
                                 )
                             else:
@@ -2704,12 +2716,11 @@ class MapManager:
                 if (is_dm or (is_own and self._can_place_aoe())) and _aoe_hide_rect(
                     aoe, ts, ox, oy
                 ).collidepoint(mx, my):
-                    self._submit({"action": "aoe_remove", "id": aoe["id"]})
                     self._submit(
                         {
-                            **aoe,
-                            "action": "aoe_add",
-                            "hidden": not aoe.get("hidden", False),
+                            "action": "aoe_update",
+                            "id": aoe["id"],
+                            "fields": {"hidden": not aoe.get("hidden", False)},
                         }
                     )
                     return

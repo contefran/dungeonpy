@@ -22,11 +22,13 @@ from Core.combatant import (
     Combatant,
     SIGHT_RADIUS_MAX,
     SIGHT_RADIUS_MIN,
+    TRUE_SIGHT,
     normalize_sight_radius,
     normalize_temp_hp,
 )
+from Core.aoe import darkness_signature, darkness_tiles
 from Core.protocol import validate_intent, make_event, make_snapshot, make_error
-from Core.los import compute_los, extend_with_lights
+from Core.los import compute_vision
 from Core.dice import normalize_counts, roll_dice
 
 
@@ -54,6 +56,7 @@ UNDOABLE_ACTIONS = frozenset(
         "add_light_source",
         "remove_light_source",
         "aoe_add",
+        "aoe_update",
         "aoe_remove",
     }
 )
@@ -103,6 +106,7 @@ def _describe_intent(intent: dict) -> str:
         "add_light_source": "add light",
         "remove_light_source": "remove light",
         "aoe_add": "add AoE",
+        "aoe_update": "change AoE",
         "aoe_remove": "remove AoE",
     }.get(action, str(action))
 
@@ -479,21 +483,41 @@ class GameServer:
         own = getattr(combatant, "sight_radius", None)
         return self.visibility_radius if own is None else own
 
-    def _update_explored(self, name: str, pos) -> list[dict]:
+    def _darkness_tiles(self) -> frozenset:
+        """Tiles under a Darkness zone that is in effect."""
+        return darkness_tiles(
+            self.aoe_areas,
+            self.map_grid,
+            self.door_states,
+            self.iron_door_states,
+            self.secret_door_states,
+        )
+
+    def _update_explored(self, name: str, pos, darkness=None) -> list[dict]:
         """
-        Compute LOS from *pos*, add newly visible tiles to explored_tiles[name],
-        and return a targeted explored_updated event if any new tiles were found.
+        Compute what *name* sees from *pos* (line of sight, lights, Darkness),
+        add the newly visible tiles to explored_tiles[name], and return a
+        targeted explored_updated event if any new tiles were found.
+        *darkness* saves recomputing the Darkness tiles for several characters.
         """
         if not self.map_grid or not pos:
             return []
         c = self._get(name)
         size = c.size if c else 1
         los_origin = [pos[0] + size // 2, pos[1] + size // 2] if size > 1 else pos
-        doors = (self.door_states, self.iron_door_states, self.secret_door_states)
-        los = compute_los(self.map_grid, los_origin, self.sight_radius_for(c), *doors)
-        extend_with_lights(los, self.map_grid, los_origin, self.light_sources, *doors)
+        seen, _dark_seen = compute_vision(
+            self.map_grid,
+            los_origin,
+            self.sight_radius_for(c),
+            self.light_sources,
+            self.door_states,
+            self.iron_door_states,
+            self.secret_door_states,
+            darkness=self._darkness_tiles() if darkness is None else darkness,
+            true_sight=bool(c) and TRUE_SIGHT in c.conditions,
+        )
         already = self.explored_tiles.get(name, set())
-        new_tiles = los - already
+        new_tiles = seen - already
         if not new_tiles:
             return []
         self.explored_tiles.setdefault(name, set()).update(new_tiles)
@@ -513,9 +537,10 @@ class GameServer:
         have a token on the map.  Returns the explored_updated events.
         """
         events = []
+        darkness = self._darkness_tiles()
         for c in self.combatants:
             if c.pos and (c.is_pc or c.name in self.player_move_locks):
-                events += self._update_explored(c.name, c.pos)
+                events += self._update_explored(c.name, c.pos, darkness)
         return events
 
     # ------------------------------------------------------------------
@@ -563,10 +588,9 @@ class GameServer:
         """Push an undo step for an intent that has just been applied.
 
         *before* is the state captured before it.  Nothing is recorded if the
-        intent changed nothing.  Two intents that are one gesture on screen
-        are merged into the previous step: an AoE being moved, rotated or
-        hidden (sent as a remove followed by an add) and a sight-radius slider
-        being dragged (a stream of updates to the same combatant).
+        intent changed nothing.  A sight-radius slider being dragged sends a
+        stream of updates to the same combatant: one gesture on screen, so
+        they are merged into a single step.
         """
         explored = _explored_in(events)
         if not explored and self._history_state() == before:
@@ -582,11 +606,7 @@ class GameServer:
 
         top = self._undo_stack[-1] if self._undo_stack else None
         if top is not None and now - top["time"] <= _MERGE_WINDOW:
-            aoe_changed = action == "aoe_add" and top["action"] == "aoe_remove"
-            if aoe_changed or (key is not None and key == top["key"]):
-                if aoe_changed:
-                    top["action"] = "aoe_change"
-                    top["label"] = "change AoE"
+            if key is not None and key == top["key"]:
                 for name, tiles in explored.items():
                     top["explored"].setdefault(name, set()).update(tiles)
                 top["time"] = now
@@ -697,8 +717,13 @@ class GameServer:
 
         undoable = action in UNDOABLE_ACTIONS
         before = self._history_state() if undoable else None
+        is_aoe = action in ("aoe_add", "aoe_update", "aoe_remove")
+        dark_before = darkness_signature(self.aoe_areas) if is_aoe else None
         events = self._apply_intent(intent)
-        if action in _SIGHT_ACTIONS:
+        # An AoE matters to sight only if it changed the Darkness in effect.
+        if action in _SIGHT_ACTIONS or (
+            is_aoe and darkness_signature(self.aoe_areas) != dark_before
+        ):
             events = events + self._refresh_explored()
 
         if undoable:
@@ -1223,6 +1248,25 @@ class GameServer:
             }
             self.aoe_areas.append(aoe)
             return [{"type": "event", "action": "aoe_added", "aoe": aoe}]
+
+        if action == "aoe_update":
+            # Move, rotate or show/hide an AoE in one step: it keeps its id
+            # and is never absent in between (a Darkness zone that vanished
+            # for a moment would show the players what it hides).
+            aoe = next(
+                (a for a in self.aoe_areas if a["id"] == intent.get("id")), None
+            )
+            if aoe is None:
+                return []
+            fields = intent.get("fields", {})
+            if "anchor" in fields:
+                anchor = fields["anchor"]
+                aoe["anchor"] = [float(anchor[0]), float(anchor[1])]
+            if "angle" in fields:
+                aoe["angle"] = float(fields["angle"])
+            if "hidden" in fields:
+                aoe["hidden"] = bool(fields["hidden"])
+            return [{"type": "event", "action": "aoe_updated", "aoe": dict(aoe)}]
 
         if action == "aoe_remove":
             aoe_id = intent.get("id")

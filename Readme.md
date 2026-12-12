@@ -57,7 +57,8 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 ### Visibility System
 - **Fog of war**: players only see tiles within their token's line of sight
 - **Sight radius**: the DM sets a default sight radius for everyone, and can give any character its own (e.g. darkvision, a blinded scout)
-- **Invisible** condition: the token is hidden from players unless they have the *See Invisible* condition
+- **Invisible** condition: the token is hidden from players unless they have the *See Invisible* or *True Sight* condition
+- **Darkness**: a zone of magical darkness the DM can place. Characters cannot see into it, through it, or out of it, and it swallows light. The **True Sight** condition sees through it
 - **Hidden** condition: the token is invisible to all players, regardless of conditions
 
 ### Multiplayer
@@ -362,6 +363,7 @@ Conditions with a duration (e.g. Invisible for 2 rounds) expire automatically at
 | Place an object | Toolbar → **Add Object** → pick an image → click a tile |
 | Remove an object | Click the **×** button on the object |
 | Add an AoE | Toolbar → **Add AoE** → pick shape, size, color → click to place (sphere: one click; cone/line: click anchor then click direction) |
+| Cast Darkness | Toolbar → **Add AoE** → pick **Darkness (blocks sight)** at the end of the color list → place it, then click its **eye** button: it takes effect only once shown to the players. Give a character the **True Sight** condition in the tracker to let it see through |
 | Move an AoE | Drag the **×** handle at the anchor |
 | Remove an AoE | Click the **×** handle at the anchor |
 | Toggle AoE visibility for players | Click the **eye** button beside the AoE handle |
@@ -382,13 +384,13 @@ When you launch DungeonPy and select **Player**, a dialog asks for your characte
 |--------|-----|
 | Move your token | Drag it (only when the DM has enabled movement) |
 | Highlight a tile | Click a floor tile (only when the DM has enabled selection) |
-| Place an AoE | Toolbar → **Add AoE** (only when the DM has enabled AoE placement) |
+| Place an AoE | Toolbar → **Add AoE** (only when the DM has enabled AoE placement). The colors include black, e.g. to mark where you want to cast Darkness; the Darkness zone itself is placed by the DM |
 | Remove your AoE | Click the **×** handle on your own AoE |
 | Measure a distance | Toolbar → **Ruler** → drag from one tile to another. Dragging your token also shows how far it has moved. Only you see your measurements |
 | Toggle chat | Toolbar button in the map window |
 | Quit | **Quit** button in the chat window, or close the map |
 
-You see only the tiles your character can currently see. Tiles you have visited before remain visible but dimmed. Creatures with the **Invisible** condition are hidden unless your character has **See Invisible**; creatures with the **Hidden** condition are never visible on your map.
+You see only the tiles your character can currently see. Tiles you have visited before remain visible but dimmed. Creatures with the **Invisible** condition are hidden unless your character has **See Invisible** or **True Sight**; creatures with the **Hidden** condition are never visible on your map. A zone of magical **Darkness** shows as solid blackness: you cannot see into it or past it. Standing inside one, your whole map goes black — only the grid, tile highlights and your own token remain — until you step out. The **True Sight** condition sees through it.
 
 ---
 
