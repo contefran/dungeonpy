@@ -39,7 +39,7 @@ def _resolve_color(color: str, default: tuple = DM_COLOR) -> tuple:
             return default
     return _ALL_COLORS.get(color, default)
 
-TOOLBAR_WIDTH = 60  # pixel width of the right-side tool panel
+TOOLBAR_WIDTH = 112  # pixel width of the right-side tool panel (two columns)
 
 
 def _aoe_tiles(
@@ -1349,42 +1349,57 @@ class MapManager:
             return True
         return bool(self.server.player_aoe_locks.get(self._player_name))
 
-    def _toolbar_button_rects(self, screen_w: int) -> dict:
-        """Compute toolbar button rects from current screen width."""
-        x0 = screen_w - TOOLBAR_WIDTH + 8
-        rects = {
-            "select": pygame.Rect(x0, 12, 44, 44),
-            "highlight": pygame.Rect(x0, 64, 44, 44),
-            "ruler": pygame.Rect(x0, 116, 44, 44),
-            "clear": pygame.Rect(x0, 168, 44, 44),
-        }
-        if self._chat_toggle_fn is not None:
-            rects["chat"] = pygame.Rect(x0, rects["clear"].bottom + 16, 44, 44)
-        if self._player_name is not None:
-            chat_bottom = (
-                rects["chat"].bottom if "chat" in rects else rects["clear"].bottom
-            )
-            rects["recenter"] = pygame.Rect(x0, chat_bottom + 8, 44, 44)
-            rects["add_aoe"] = pygame.Rect(x0, rects["recenter"].bottom + 16, 44, 44)
+    def _toolbar_layout(self, screen_w: int) -> tuple:
+        """Place the toolbar buttons in two columns.
+
+        Returns ``(rects, separators)``: the button rects by name, and the y
+        of the line drawn between each group of buttons.  A button that is
+        not available in this mode (chat for the DM, objects for a player…)
+        is simply absent, and the ones after it close the gap.
+        """
         if self._player_name is None:
-            rects["recenter_all"] = pygame.Rect(x0, rects["clear"].bottom + 16, 44, 44)
-            rects["add_object"] = pygame.Rect(
-                x0, rects["recenter_all"].bottom + 16, 44, 44
-            )
-            rects["remove_object"] = pygame.Rect(
-                x0, rects["add_object"].bottom + 8, 44, 44
-            )
-            rects["add_light"] = pygame.Rect(
-                x0, rects["remove_object"].bottom + 16, 44, 44
-            )
-            rects["remove_light"] = pygame.Rect(
-                x0, rects["add_light"].bottom + 8, 44, 44
-            )
-            rects["add_aoe"] = pygame.Rect(
-                x0, rects["remove_light"].bottom + 16, 44, 44
-            )
-        rects["dice"] = pygame.Rect(x0, rects["add_aoe"].bottom + 16, 44, 44)
-        return rects
+            groups = [
+                ["select", "highlight", "ruler", "clear"],
+                [
+                    "add_object",
+                    "remove_object",
+                    "add_light",
+                    "remove_light",
+                    "add_aoe",
+                    "recenter_all",
+                ],
+                ["dice"],
+            ]
+        else:
+            groups = [
+                ["select", "highlight", "ruler", "clear"],
+                ["add_aoe", "recenter"],
+                ["chat", "dice"],
+            ]
+        if self._chat_toggle_fn is None:
+            groups = [[key for key in group if key != "chat"] for group in groups]
+
+        size, gap, margin = 44, 8, 8
+        left = screen_w - TOOLBAR_WIDTH + margin
+        rects, separators = {}, []
+        y = 12
+        for group in groups:
+            if not group:
+                continue
+            if rects:
+                separators.append(y)  # halfway between the two groups
+                y += gap
+            for i, key in enumerate(group):
+                column, row = i % 2, i // 2
+                rects[key] = pygame.Rect(
+                    left + column * (size + gap), y + row * (size + gap), size, size
+                )
+            y += ((len(group) + 1) // 2) * (size + gap)
+        return rects, separators
+
+    def _toolbar_button_rects(self, screen_w: int) -> dict:
+        """Toolbar button rects by name, for the current screen width."""
+        return self._toolbar_layout(screen_w)[0]
 
     def _handle_toolbar_click(self, mx, my):
         screen_w = pygame.display.get_surface().get_width()
@@ -1474,7 +1489,9 @@ class MapManager:
         pygame.draw.rect(screen, (25, 25, 35), (x0, 0, TOOLBAR_WIDTH, sh))
         pygame.draw.line(screen, (70, 70, 90), (x0, 0), (x0, sh), 1)
 
-        rects = self._toolbar_button_rects(sw)
+        rects, separators = self._toolbar_layout(sw)
+        for sep_y in separators:
+            pygame.draw.line(screen, (55, 55, 70), (x0 + 8, sep_y), (sw - 8, sep_y), 1)
         can_hl = self._can_highlight()
         is_sel = self.active_tool == "select"
         is_hl = self.active_tool == "highlight"
@@ -1535,10 +1552,6 @@ class MapManager:
                 screen, ic, (tx, cy - 5), (tx, cy - 1 if i % 2 else cy + 1), 1
             )
 
-        # --- Separator ---
-        sep_y = rects["clear"].top - 6
-        pygame.draw.line(screen, (55, 55, 70), (x0 + 8, sep_y), (sw - 8, sep_y), 1)
-
         # --- Clear button ---
         pygame.draw.rect(screen, _BG_CLEAR, rects["clear"], border_radius=4)
         pygame.draw.rect(screen, _BORDER, rects["clear"], 1, border_radius=4)
@@ -1548,8 +1561,6 @@ class MapManager:
 
         # --- Chat button (player mode only) ---
         if self._chat_toggle_fn is not None:
-            sep_y = rects["clear"].bottom + 2
-            pygame.draw.line(screen, (55, 55, 70), (x0 + 8, sep_y), (sw - 8, sep_y), 1)
             is_chat = self._chat_visible
             bg = _BG_ACTIVE if is_chat else _BG_INACTIVE
             pygame.draw.rect(screen, bg, rects["chat"], border_radius=4)
@@ -1564,13 +1575,6 @@ class MapManager:
 
         # --- Recenter-all button (DM only) ---
         if rects.get("recenter_all"):
-            pygame.draw.line(
-                screen,
-                (55, 55, 70),
-                (x0 + 8, rects["recenter_all"].top - 8),
-                (sw - 8, rects["recenter_all"].top - 8),
-                1,
-            )
             is_picking = self.active_tool == "recenter_pick"
             bg = (70, 55, 85) if is_picking else _BG_INACTIVE
             pygame.draw.rect(screen, bg, rects["recenter_all"], border_radius=4)
@@ -1585,13 +1589,6 @@ class MapManager:
         if rects.get("add_object"):
             is_add_obj = self.active_tool == "add_object"
             is_picking = self._picking_object
-            pygame.draw.line(
-                screen,
-                (55, 55, 70),
-                (x0 + 8, rects["add_object"].top - 8),
-                (sw - 8, rects["add_object"].top - 8),
-                1,
-            )
             bg = (
                 (40, 70, 40)
                 if is_add_obj
@@ -1629,13 +1626,6 @@ class MapManager:
         if rects.get("add_light"):
             is_add_light = self.active_tool == "add_light"
             is_pick_light = self._picking_light
-            pygame.draw.line(
-                screen,
-                (55, 55, 70),
-                (x0 + 8, rects["add_light"].top - 8),
-                (sw - 8, rects["add_light"].top - 8),
-                1,
-            )
             bg = (
                 (55, 50, 20)
                 if is_add_light
@@ -1672,13 +1662,6 @@ class MapManager:
             is_aoe = self.active_tool in ("aoe_place", "aoe_anchor", "aoe_rotate")
             is_pick_aoe = self._picking_aoe
             can_aoe = self._can_place_aoe()
-            pygame.draw.line(
-                screen,
-                (55, 55, 70),
-                (x0 + 8, rects["add_aoe"].top - 8),
-                (sw - 8, rects["add_aoe"].top - 8),
-                1,
-            )
             bg = (
                 (70, 30, 30)
                 if is_aoe
@@ -1705,13 +1688,6 @@ class MapManager:
 
         # --- Recenter button (player mode only) ---
         if rects.get("recenter"):
-            pygame.draw.line(
-                screen,
-                (55, 55, 70),
-                (x0 + 8, rects["recenter"].top - 4),
-                (sw - 8, rects["recenter"].top - 4),
-                1,
-            )
             pygame.draw.rect(screen, _BG_INACTIVE, rects["recenter"], border_radius=4)
             pygame.draw.rect(screen, _BORDER, rects["recenter"], 1, border_radius=4)
             cx, cy = rects["recenter"].centerx, rects["recenter"].centery - 6
@@ -1724,13 +1700,6 @@ class MapManager:
 
         # --- Dice mat button (everyone) ---
         is_dice = self._dice_mat.visible
-        pygame.draw.line(
-            screen,
-            (55, 55, 70),
-            (x0 + 8, rects["dice"].top - 8),
-            (sw - 8, rects["dice"].top - 8),
-            1,
-        )
         bg = _BG_ACTIVE if is_dice else _BG_INACTIVE
         pygame.draw.rect(screen, bg, rects["dice"], border_radius=4)
         pygame.draw.rect(screen, _BORDER, rects["dice"], 1, border_radius=4)
