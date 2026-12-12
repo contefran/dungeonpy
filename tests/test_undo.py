@@ -5,7 +5,6 @@ alone, how gestures merge into one step, and how the fog follows.
 import pytest
 
 from Core.combatant import Combatant
-from Core.los import compute_los, extend_with_lights
 from Core.map_manager import MapManager
 from Core.protocol import validate_intent
 from Core.server import UNDO_LIMIT, GameServer
@@ -404,18 +403,6 @@ def test_a_visible_light_extends_the_explored_tiles(server, tmp_path):
     assert column_set(server, "Alice") == {0, 1, 2, 3, 4, 5}
     do(server, "undo")  # the light
     assert column_set(server, "Alice") == {0, 1, 2}
-
-
-def test_extend_with_lights_needs_the_source_in_sight():
-    grid = [[1] * 12]
-    seen = compute_los(grid, (0, 0), 2)
-    far = [{"pos": [6, 0], "radius": 3}]
-    assert extend_with_lights(set(seen), grid, far) == seen
-    near = [{"pos": [2, 0], "radius": 3}]
-    assert (5, 0) in extend_with_lights(set(seen), grid, near)
-    # a light seen only by another light's glow counts too
-    chained = extend_with_lights(set(seen), grid, near + [{"pos": [5, 0], "radius": 3}])
-    assert (8, 0) in chained
 
 
 # ------------------------------------------------------------ player's map

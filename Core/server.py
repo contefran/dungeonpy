@@ -491,7 +491,7 @@ class GameServer:
         los_origin = [pos[0] + size // 2, pos[1] + size // 2] if size > 1 else pos
         doors = (self.door_states, self.iron_door_states, self.secret_door_states)
         los = compute_los(self.map_grid, los_origin, self.sight_radius_for(c), *doors)
-        extend_with_lights(los, self.map_grid, self.light_sources, *doors)
+        extend_with_lights(los, self.map_grid, los_origin, self.light_sources, *doors)
         already = self.explored_tiles.get(name, set())
         new_tiles = los - already
         if not new_tiles:

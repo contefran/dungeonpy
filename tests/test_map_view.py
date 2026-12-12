@@ -136,3 +136,112 @@ def test_toolbar_separators_fall_between_the_groups():
 def test_two_column_toolbar_is_about_half_as_tall():
     rects, _ = toolbar()
     assert max(r.bottom for r in rects.values()) < 340  # was 616 in one column
+
+
+# ------------------------------------------------------- lights and the fog
+
+
+def lit_map(player):
+    """One-row map with a light at column 2; the tile size is 10 px."""
+    server = GameServer(snapshot_interval=0)
+    server.light_sources.append({"pos": [2, 0], "radius": 4, "color": "warm", "alpha": 200})
+    m = MapManager(server, "", map_data=[[1] * 8])
+    m.tile_size = 10
+    if player:
+        m._player_name = "Alice"
+    return m
+
+
+def glows(surface, col):
+    return surface.get_at((col * 10 + 5, 5))[:3] != (0, 0, 0)
+
+
+def test_dm_sees_the_glow_of_a_light_everywhere():
+    mm = lit_map(player=False)
+    surface = pygame.Surface((80 + TOOLBAR_WIDTH, 10))
+    mm.draw_lights(surface)
+    assert all(glows(surface, col) for col in range(0, 5))
+
+
+def test_player_sees_the_glow_only_on_tiles_in_sight():
+    mm = lit_map(player=True)
+    mm._current_los = {(0, 0), (1, 0), (2, 0)}
+    mm._explored_tiles = {(col, 0) for col in range(8)}  # all remembered
+    surface = pygame.Surface((80 + TOOLBAR_WIDTH, 10))
+    mm.draw_lights(surface)
+    assert [glows(surface, col) for col in range(5)] == [True, True, True, False, False]
+
+
+def test_player_out_of_sight_of_a_lit_area_sees_no_glow_at_all():
+    mm = lit_map(player=True)
+    mm._current_los = {(7, 0)}
+    mm._explored_tiles = {(col, 0) for col in range(8)}
+    surface = pygame.Surface((80 + TOOLBAR_WIDTH, 10))
+    mm.draw_lights(surface)
+    assert not any(glows(surface, col) for col in range(8))
+
+
+# ----------------------------------------------- player sight is recomputed
+# only when something it depends on changes
+
+
+def sighted_player(monkeypatch):
+    from Core import map_manager
+    from Core.combatant import Combatant
+
+    server = GameServer(snapshot_interval=0)
+    server.combatants.append(Combatant("Alice", 10, pos=[1, 0], is_pc=True))
+    m = MapManager(server, "", map_data=[[1, 1, 1, 3, 1, 1, 1, 1]])
+    m._player_name = "Alice"
+    calls = []
+    real = map_manager.compute_los
+
+    def counting(*args, **kwargs):
+        calls.append(args[1])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(map_manager, "compute_los", counting)
+    return m, server, calls
+
+
+def test_sight_is_not_recomputed_while_nothing_changes(monkeypatch):
+    mm, server, calls = sighted_player(monkeypatch)
+    mm._update_los()
+    first = set(mm._current_los)
+    assert calls
+    calls.clear()
+    for _ in range(5):
+        mm._update_los()
+    assert calls == [] and mm._current_los == first
+
+
+def test_sight_follows_a_move_a_door_a_light_and_the_radius(monkeypatch):
+    mm, server, calls = sighted_player(monkeypatch)
+    mm._update_los()
+    assert (4, 0) not in mm._current_los  # behind the closed door
+
+    server.door_states[(0, 3)] = "open"
+    mm._update_los()
+    assert (4, 0) in mm._current_los
+
+    server.visibility_radius = 2
+    mm._update_los()
+    assert (4, 0) not in mm._current_los
+
+    server.light_sources.append({"pos": [6, 0], "radius": 1})
+    mm._update_los()
+    assert (6, 0) in mm._current_los
+
+    server.combatants[0].pos = [0, 0]
+    mm._update_los()
+    assert (3, 0) not in mm._current_los and (2, 0) in mm._current_los
+
+
+def test_sight_is_recomputed_after_tiles_are_forgotten(monkeypatch):
+    mm, server, calls = sighted_player(monkeypatch)
+    mm._update_los()
+    in_sight = set(mm._current_los)
+    mm._pending_forget.append({(2, 0)})  # an undo took a tile back...
+    mm._update_los()
+    assert (2, 0) in mm._explored_tiles  # ...but it is in sight: seen again
+    assert mm._current_los == in_sight

@@ -275,6 +275,8 @@ class MapManager:
         # Tile sets to drop from the fog memory after an undo.  Filled by the
         # event thread, emptied by the render thread in _update_los().
         self._pending_forget: list = []
+        # What the current LOS set was computed from; None = compute it again.
+        self._los_signature: tuple | None = None
         # Transient status line: (text, time.monotonic() when it expires)
         self._flash: tuple | None = None
         self._chat_unread: bool = False  # unread message arrived while chat closed
@@ -449,12 +451,13 @@ class MapManager:
 
     def render(self, screen):
         screen.fill((0, 0, 0))
+        if self._player_name:
+            self._update_los()  # first: the layers below depend on what is in sight
         self.draw_map(screen)
         self.draw_objects(screen)
         self.draw_lights(screen)
         self.draw_aoes(screen)
         if self._player_name:
-            self._update_los()
             self._draw_fog(screen)
         self.draw_grid(screen)
         self._draw_highlights(screen)
@@ -915,12 +918,17 @@ class MapManager:
     def draw_lights(self, screen):
         """Draw LOS-aware tile-based light glows above the map, below fog.
         Uses compute_los so walls and corners block the light correctly.
-        Wall and void tiles are excluded from illumination."""
+        Wall and void tiles are excluded from illumination.
+
+        A player sees a glow only on the tiles in sight right now: a light is
+        not part of what is remembered about an explored area, so it does not
+        show through the fog (and neither does one lit or put out since)."""
         if not self.server.light_sources or not self.map_data:
             return
         ts = self.tile_size
         tile_surf = pygame.Surface((ts, ts), pygame.SRCALPHA)
         col0, col1, row0, row1 = self._visible_tiles(screen)
+        in_sight = self._current_los if self._player_name else None
         for ls in self.server.light_sources:
             pos = ls.get("pos")
             radius = ls.get("radius", 4)
@@ -950,6 +958,8 @@ class MapManager:
                 # Skip tiles off screen and non-floor tiles (walls, voids)
                 if not (row0 <= tr < row1 and col0 <= tc < col1):
                     continue
+                if in_sight is not None and (tc, tr) not in in_sight:
+                    continue  # player: remembered or unexplored tile
                 tile_type = self.map_data[tr][tc]
                 if tile_type in (0, 2):  # void, wall
                     continue
@@ -1841,6 +1851,7 @@ class MapManager:
         """
         while self._pending_forget:
             tiles = self._pending_forget.pop(0)
+            self._los_signature = None  # re-add whatever is still in sight
             self._explored_tiles -= tiles
             for memory in (
                 self._player_door_states,
@@ -1877,6 +1888,7 @@ class MapManager:
         self._apply_forgotten_tiles()
         if not self.map_data or not self._player_name:
             self._current_los = set()
+            self._los_signature = None
             return
         token = next(
             (
@@ -1888,10 +1900,29 @@ class MapManager:
         )
         if not token:
             self._current_los = set()
+            self._los_signature = None
             return
         # LOS origin = centre tile of the footprint
         s = token.size
         los_origin = [token.pos[0] + s // 2, token.pos[1] + s // 2]
+
+        # Sight only changes when one of these does; this runs every frame,
+        # so everything below is skipped while they stay the same.
+        signature = (
+            id(self.map_data),
+            tuple(los_origin),
+            self.server.sight_radius_for(token),
+            tuple(sorted(self.server.door_states.items())),
+            tuple(sorted(self.server.iron_door_states.items())),
+            tuple(sorted(self.server.secret_door_states.items())),
+            tuple(
+                (tuple(ls["pos"]), ls.get("radius", 4))
+                for ls in self.server.light_sources
+                if ls.get("pos")
+            ),
+        )
+        if signature == self._los_signature:
+            return
         # Sight is gated by the door states this player last saw.  Seeing a
         # door updates that memory, which can change what is in sight (a door
         # remembered open that is now shut), so repeat until nothing changes:
@@ -1908,20 +1939,28 @@ class MapManager:
             if not self._learn_door_states(los):
                 break
         self._current_los = los
-        # Layer 2: a light source extends visibility only if the player can see the light source
-        # tile itself. If the source is visible, add all tiles it illuminates.
+        # Layer 2: lit tiles are visible beyond the sight radius, but only
+        # those the player has a clear line to (through the doors as last
+        # seen).  How far each light spreads follows the true door states.
         extend_with_lights(
             self._current_los,
             self.map_data,
+            los_origin,
             self.server.light_sources,
-            self.server.door_states,
-            self.server.iron_door_states,
-            self.server.secret_door_states,
+            self._player_door_states,
+            self._player_iron_door_states,
+            self._player_secret_door_states,
+            light_door_states=(
+                self.server.door_states,
+                self.server.iron_door_states,
+                self.server.secret_door_states,
+            ),
         )
 
         # Accumulate into local explored set (server is authoritative but this keeps
         # rendering smooth without waiting for the server round-trip)
         self._explored_tiles.update(self._current_los)
+        self._los_signature = signature
 
     def _visible_tiles(self, screen) -> tuple:
         """Tiles that are at least partly inside the map area of the window,

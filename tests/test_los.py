@@ -6,7 +6,7 @@ Tile codes: 0=void (opaque), 1=floor (transparent), 2=wall (opaque),
             3=wooden door, 4=iron door, 5=secret door.
 """
 
-from Core.los import WALL_BONUS, compute_los
+from Core.los import WALL_BONUS, compute_los, extend_with_lights
 
 
 # ---------------------------------------------------------------------------
@@ -194,3 +194,98 @@ def test_cannot_see_around_a_corner():
     ]
     result = compute_los(grid, (0, 0), radius=5)
     assert (2, 0) not in result  # blocked by wall at (1,0)
+
+
+# ---------------------------------------------------------------------------
+# Lights extend sight — along clear lines only
+# ---------------------------------------------------------------------------
+
+# Two rooms joined by an opening in the middle row; a wall stub on the top
+# and bottom rows separates them.
+#        col: 0123456789
+TWO_ROOMS = [
+    [2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+    [2, 1, 1, 1, 2, 1, 1, 1, 1, 2],
+    [2, 1, 1, 1, 1, 1, 1, 1, 1, 2],
+    [2, 1, 1, 1, 2, 1, 1, 1, 1, 2],
+    [2, 2, 2, 2, 2, 2, 2, 2, 2, 2],
+]
+
+
+def seen_with_lights(grid, origin, radius, lights, **kwargs):
+    return extend_with_lights(
+        compute_los(grid, origin, radius), grid, origin, lights, **kwargs
+    )
+
+
+def test_a_far_light_is_seen_along_a_clear_line():
+    corridor = [[1] * 12]
+    assert (9, 0) not in compute_los(corridor, (0, 0), 2)
+    seen = seen_with_lights(corridor, (0, 0), 2, [{"pos": [8, 0], "radius": 2}])
+    assert {(6, 0), (7, 0), (8, 0), (9, 0), (10, 0)} <= seen
+    # the unlit stretch in between stays out of sight
+    assert not {(3, 0), (4, 0), (5, 0)} & seen
+
+
+def test_a_light_does_not_show_what_is_behind_a_wall():
+    # Viewer bottom-left, next to the wall stub; the light in the other room
+    # is in sight through the opening and lights the tile behind the stub.
+    viewer, behind_stub = (3, 3), (5, 3)
+    light = [{"pos": [6, 1], "radius": 4}]
+    assert (6, 1) in compute_los(TWO_ROOMS, viewer, 10)  # the source is in sight
+    assert behind_stub in compute_los(TWO_ROOMS, (6, 1), 4)  # and lights the tile
+    seen = seen_with_lights(TWO_ROOMS, viewer, 2, light)
+    assert behind_stub not in seen
+    assert (5, 1) in seen and (6, 1) in seen  # lit, and in line with the opening
+
+
+def test_lights_do_not_chain_around_corners():
+    # Regression: a light counted as "seen" because another light's glow
+    # reached it, and then revealed everything it lit.
+    viewer = (3, 3)
+    lights = [{"pos": [5, 2], "radius": 2}, {"pos": [8, 3], "radius": 6}]
+    seen = seen_with_lights(TWO_ROOMS, viewer, 2, lights)
+    assert (5, 3) not in seen and (6, 3) not in seen
+
+
+def test_a_light_out_of_sight_still_shows_the_lit_tiles_in_line():
+    # The source sits behind the stub, but part of its glow falls in the
+    # opening the viewer looks through.
+    viewer = (1, 2)
+    seen = seen_with_lights(TWO_ROOMS, viewer, 2, [{"pos": [5, 1], "radius": 3}])
+    assert (7, 2) in seen  # straight down the middle row
+    assert (5, 1) not in compute_los(TWO_ROOMS, viewer, 2)
+
+
+def test_a_lit_room_keeps_its_walls():
+    light = {"pos": [7, 2], "radius": 3}
+    seen = seen_with_lights(TWO_ROOMS, (1, 2), 2, [light])
+    assert {(9, 1), (9, 2), (9, 3)} <= seen  # the far wall
+    # ... and every lit wall beside a floor tile that is in sight, even where
+    # the straight line to the wall itself is clipped by a neighbouring wall.
+    lit = compute_los(TWO_ROOMS, light["pos"], light["radius"])
+    for col, row in lit:
+        if TWO_ROOMS[row][col] != 2:
+            continue
+        beside = [(col + 1, row), (col - 1, row), (col, row + 1), (col, row - 1)]
+        if any(
+            n in seen and TWO_ROOMS[n[1]][n[0]] == 1
+            for n in beside
+            if 0 <= n[1] < len(TWO_ROOMS) and 0 <= n[0] < len(TWO_ROOMS[0])
+        ):
+            assert (col, row) in seen
+
+
+def test_viewer_lines_and_light_spread_can_use_different_door_states():
+    # col:      0  1  2  3  4  5
+    hall = [[1, 1, 3, 1, 1, 1]]
+    light = [{"pos": [4, 0], "radius": 2}]
+    # The viewer still remembers the door open, but it has been shut since:
+    # the light no longer spreads past it, and beyond it nothing is added.
+    seen = seen_with_lights(
+        hall, (0, 0), 1, light, door_states={(0, 2): "open"}, light_door_states=({}, {}, {})
+    )
+    assert (3, 0) in seen and (1, 0) in seen
+    # The viewer believes the door shut: nothing behind it, lit or not.
+    seen = seen_with_lights(hall, (0, 0), 1, light, door_states={})
+    assert not {(3, 0), (4, 0), (5, 0)} & seen

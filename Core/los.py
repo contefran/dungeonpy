@@ -55,27 +55,7 @@ def compute_los(
     n_rows = len(map_grid)
     n_cols = len(map_grid[0]) if n_rows else 0
     ox, oy = pos
-    ds = door_states or {}
-    ids = iron_door_states or {}
-    sds = secret_door_states or {}
-
-    def is_opaque(c, r):
-        if not (0 <= r < n_rows and 0 <= c < n_cols):
-            return True
-        t = map_grid[r][c]
-        if t == 0:
-            return True
-        if t in (1, 6):
-            return False
-        if t == 2:
-            return True
-        if t == 3:
-            return ds.get((r, c), "closed") != "open"
-        if t == 4:
-            return ids.get((r, c), "closed") != "open"
-        if t == 5:
-            return sds.get((r, c), "closed") != "open"
-        return False
+    is_opaque = _opacity(map_grid, door_states, iron_door_states, secret_door_states)
 
     # ------------------------------------------------------------------
     # Pass 1: standard Bresenham LOS within normal radius
@@ -148,35 +128,93 @@ def compute_los(
 def extend_with_lights(
     visible,
     map_grid,
+    origin,
     light_sources,
     door_states=None,
     iron_door_states=None,
     secret_door_states=None,
+    light_door_states=None,
 ):
     """
-    Add to *visible* the tiles lit by every light source that can be seen.
+    Add to *visible* the lit tiles that the viewer at *origin* has a clear
+    line to, however far away they are.
 
-    A light extends sight only if its own tile is visible; then everything it
-    illuminates is visible too. Sources are taken in order and checked against
-    the growing set, so a light seen only by another light's glow counts.
+    Light extends how far one sees, never around what one sees: a tile lit by
+    a light source counts only if nothing stands between the viewer and that
+    tile.  Whether the source itself is in sight does not matter.  A lit wall
+    whose line is clipped by a neighbouring wall is still shown if a floor
+    tile beside it is visible (as in compute_los), so lit rooms keep their
+    walls.
+
+    *door_states* / *iron_door_states* / *secret_door_states* are the door
+    states the viewer's lines are tested against.  *light_door_states* is an
+    optional ``(doors, iron, secret)`` triple deciding how far each light
+    spreads; it defaults to the same states.  (A player's map tests its own
+    lines against the doors as it last saw them, and the lights against the
+    true states.)
+
     The single rule shared by the player's map and the server's explored-tile
-    record. Mutates and returns *visible*.
+    record.  Mutates and returns *visible*.
     """
+    if not map_grid:
+        return visible
+    viewer_doors = (door_states, iron_door_states, secret_door_states)
+    is_opaque = _opacity(map_grid, *viewer_doors)
+    ox, oy = origin
     for light in light_sources:
         lpos = light.get("pos")
-        if not lpos or (lpos[0], lpos[1]) not in visible:
-            continue  # no position, or behind a wall / out of range
-        visible.update(
-            compute_los(
-                map_grid,
-                lpos,
-                light.get("radius", 4),
-                door_states,
-                iron_door_states,
-                secret_door_states,
-            )
+        if not lpos:
+            continue
+        lit = compute_los(
+            map_grid, lpos, light.get("radius", 4), *(light_door_states or viewer_doors)
         )
+        clipped_walls = []
+        for tile in lit:
+            if tile in visible:
+                continue
+            if _clear_line(ox, oy, tile[0], tile[1], is_opaque):
+                visible.add(tile)
+            elif is_opaque(*tile):
+                clipped_walls.append(tile)
+        for tc, tr in clipped_walls:
+            for neighbour in ((tc + 1, tr), (tc - 1, tr), (tc, tr + 1), (tc, tr - 1)):
+                if neighbour in visible and not is_opaque(*neighbour):
+                    visible.add((tc, tr))
+                    break
     return visible
+
+
+def _opacity(map_grid, door_states=None, iron_door_states=None, secret_door_states=None):
+    """Return ``is_opaque(col, row)`` for *map_grid* with the given door states.
+
+    Outside the map, void and walls block sight; floor and traps never do;
+    a door blocks it unless its state is "open" (no state = closed).
+    """
+    n_rows = len(map_grid)
+    n_cols = len(map_grid[0]) if n_rows else 0
+    ds = door_states or {}
+    ids = iron_door_states or {}
+    sds = secret_door_states or {}
+
+    def is_opaque(c, r):
+        if not (0 <= r < n_rows and 0 <= c < n_cols):
+            return True
+        t = map_grid[r][c]
+        if t == 0:
+            return True
+        if t in (1, 6):
+            return False
+        if t == 2:
+            return True
+        if t == 3:
+            return ds.get((r, c), "closed") != "open"
+        if t == 4:
+            return ids.get((r, c), "closed") != "open"
+        if t == 5:
+            return sds.get((r, c), "closed") != "open"
+        return False
+
+    return is_opaque
 
 
 def _clear_line(x0, y0, x1, y1, is_opaque):
