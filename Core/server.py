@@ -30,6 +30,7 @@ from Core.combatant import (
     normalize_temp_hp,
 )
 from Core.aoe import sight_zones, zone_signature
+from Core.protocol import EMPTY_VIEW, encode_view
 from Core.protocol import validate_intent, make_event, make_snapshot, make_error
 from Core.los import compute_vision
 from Core.dice import normalize_counts, roll_dice
@@ -303,6 +304,15 @@ class GameServer:
         # Kept here and saved, so a player gets it back on connecting from
         # anywhere.  A conversation is only ever sent to its own player.
         self.chat_log: dict[str, list[dict]] = {}
+        # What each character sees right now, as last worked out:
+        # {name: (signature, map grid, view)} — see view_of().  The grid is
+        # held so that its id, part of the signature, cannot be reused.
+        self._view_cache: dict[str, tuple] = {}
+        # The view last sent to each player (see _view_events()).
+        self._views_sent: dict[str, dict] = {}
+        # On a player's mirror only: the view the DM's server sent for this
+        # player (None on the DM's own server, and until the first one comes).
+        self.player_view: dict | None = None
         self._subscribers: list = []
         self._seq: int = 0
         self._snapshot_interval: int = snapshot_interval
@@ -405,8 +415,8 @@ class GameServer:
         """
         Return a raw snapshot dict (no seq stamp — stamping is done in submit()).
 
-        If *player_name* is given, explored_tiles contains only that player's
-        data, and ``chat_log`` holds that player's conversation with the DM.
+        If *player_name* is given, the snapshot also carries that player's own
+        part (see ``_personal_state()``): explored tiles, current view, chat.
         Secret doors are sent as tile-5 to all clients; fog-of-war is enforced
         client-side via _player_secret_door_states.
         """
@@ -437,10 +447,34 @@ class GameServer:
             else {},
         }
         if player_name:
-            # A player's own conversation with the DM.  A snapshot made for
-            # nobody in particular is sent to everyone, so it carries no chat.
-            state["chat_log"] = list(self.chat_log.get(player_name, []))
+            state.update(self._personal_state(player_name))
         return {"type": "snapshot", "seq": self._seq, "state": state}
+
+    def _personal_state(self, player_name: str) -> dict:
+        """The part of a snapshot that is one player's own: what the
+        character has explored, what it sees right now, and the player's
+        conversation with the DM.  A snapshot made for nobody in particular
+        carries none of it."""
+        c = self._get(player_name)
+        view = self.view_of(c) if c is not None and c.pos else EMPTY_VIEW
+        return {
+            "explored_tiles": [
+                list(t) for t in self.explored_tiles.get(player_name, set())
+            ],
+            "view": encode_view(view),
+            "chat_log": list(self.chat_log.get(player_name, [])),
+        }
+
+    def personal_snapshot(self, snapshot: dict, player_name: str) -> dict:
+        """*snapshot* (one made for nobody in particular, as the server
+        emits them) as *player_name* should receive it: with that player's
+        own part added, and only that player's tiles to forget."""
+        state = dict(snapshot["state"])
+        state.update(self._personal_state(player_name))
+        if "forget_tiles" in state:
+            mine = state["forget_tiles"].get(player_name)
+            state["forget_tiles"] = {player_name: mine} if mine else {}
+        return {**snapshot, "state": state}
 
     # ------------------------------------------------------------------
     # Damage / heal
@@ -656,43 +690,141 @@ class GameServer:
         """Where the carried lights are and how far they reach."""
         return tuple((tuple(ls["pos"]), ls["radius"]) for ls in self.carried_lights())
 
-    def _sight_zones(self) -> dict:
+    def _sight_zones(self, map_grid=None) -> dict:
         """The Darkness and Magical Light in effect (see aoe.sight_zones)."""
         return sight_zones(
             self.aoe_areas,
-            self.map_grid,
+            map_grid if map_grid is not None else self.map_grid,
             self.door_states,
             self.iron_door_states,
             self.secret_door_states,
         )
 
-    def _update_explored(self, name: str, pos, zones=None) -> list[dict]:
+    def _is_tracked(self, c) -> bool:
+        """True if what *c* sees is followed: a PC, or a connected player's
+        character, with a token on the map."""
+        return bool(c.pos) and (c.is_pc or c.name in self.player_move_locks)
+
+    def _view_inputs(self) -> tuple:
+        """Everything a view depends on that is the same for every character:
+        doors, lights, the Darkness and Magical Light in effect, daylight."""
+        return (
+            tuple(sorted(self.door_states.items())),
+            tuple(sorted(self.iron_door_states.items())),
+            tuple(sorted(self.secret_door_states.items())),
+            tuple(
+                (tuple(ls["pos"]), ls.get("radius", 4))
+                for ls in self.all_lights()
+                if ls.get("pos")
+            ),
+            zone_signature(self.aoe_areas),
+            self.map_lit,
+        )
+
+    def view_of(self, c, zones=None, inputs=None, map_grid=None) -> dict:
+        """What combatant *c* sees right now: line of sight, lights, Darkness,
+        Magical Light, Darkvision, True Sight — the one place it is worked out.
+
+        Returns ``{"visible": frozenset of tiles, "dark_seen": frozenset (the
+        face of the Darkness it is looking at), "levels": {tile: light level}}``
+        (see los.compute_vision).  Do not modify it: it is kept, and returned
+        again as the same object for as long as nothing it depends on has
+        changed.  The DM's server sends it to the character's player; the
+        fog record (explored tiles) is built from it.
+
+        *zones* and *inputs* (from _sight_zones and _view_inputs) save working
+        them out again for several characters.  *map_grid* is for a map that
+        holds its own grid (a map window with no server behind it).
         """
-        Compute what *name* sees from *pos* (line of sight, lights, Darkness,
-        Magical Light), add the newly visible tiles to explored_tiles[name],
-        and return a targeted explored_updated event if any new tiles were
-        found.  *zones* (from _sight_zones) saves recomputing them for
-        several characters.
-        """
-        if not self.map_grid or not pos:
-            return []
-        c = self._get(name)
-        size = c.size if c else 1
-        los_origin = [pos[0] + size // 2, pos[1] + size // 2] if size > 1 else pos
+        grid = map_grid if map_grid is not None else self.map_grid
+        if c is None or not c.pos or not grid:
+            return EMPTY_VIEW
+        half = c.size // 2
+        origin = (c.pos[0] + half, c.pos[1] + half)
+        if inputs is None:
+            inputs = self._view_inputs()
+        signature = (
+            id(grid),
+            origin,
+            self.unaided_sight_for(c),
+            c.true_sight_range(),
+            inputs,
+        )
+        cached = self._view_cache.get(c.name)
+        if cached is not None and cached[0] == signature:
+            return cached[2]
         if zones is None:
-            zones = self._sight_zones()
-        seen, _dark_seen = compute_vision(
-            self.map_grid,
-            los_origin,
+            zones = self._sight_zones(grid)
+        levels = {}
+        visible, dark_seen = compute_vision(
+            grid,
+            origin,
             self.unaided_sight_for(c),
             self.all_lights(),
             self.door_states,
             self.iron_door_states,
             self.secret_door_states,
             darkness=zones["darkness"],
-            true_sight_radius=c.true_sight_range() if c else 0,
+            true_sight_radius=c.true_sight_range(),
+            levels=levels,
             light_zones=zones["light_zones"],
         )
+        view = {
+            "visible": frozenset(visible),
+            "dark_seen": frozenset(dark_seen),
+            "levels": levels,
+        }
+        self._view_cache[c.name] = (signature, grid, view)
+        return view
+
+    def _view_events(self) -> list[dict]:
+        """A ``view_updated`` event for every followed character whose view
+        is not the one its player was last sent (and an empty view for one
+        that is no longer on the map).  Called after every intent: a view
+        can change for many reasons, and comparing it is cheaper and safer
+        than listing them."""
+        events = []
+        zones = inputs = None
+        followed = set()
+        for c in self.combatants:
+            if not self._is_tracked(c):
+                continue
+            followed.add(c.name)
+            if inputs is None:
+                inputs, zones = self._view_inputs(), self._sight_zones()
+            view = self.view_of(c, zones, inputs)
+            sent = self._views_sent.get(c.name)
+            if sent is view:
+                continue
+            self._views_sent[c.name] = view
+            if sent is not None and sent == view:
+                continue  # worked out again, and the same as before
+            events.append(self._view_event(c.name, view))
+        for name in [n for n in self._views_sent if n not in followed]:
+            del self._views_sent[name]
+            self._view_cache.pop(name, None)
+            events.append(self._view_event(name, EMPTY_VIEW))
+        return events
+
+    @staticmethod
+    def _view_event(name: str, view: dict) -> dict:
+        return {
+            "type": "event",
+            "action": "view_updated",
+            "target": name,
+            "view": encode_view(view),
+        }
+
+    def _update_explored(self, name: str, pos, zones=None) -> list[dict]:
+        """
+        Add what *name* sees right now (see view_of) to explored_tiles[name],
+        and return a targeted explored_updated event if any new tiles were
+        found.  *zones* (from _sight_zones) saves recomputing them for
+        several characters.
+        """
+        if not self.map_grid or not pos:
+            return []
+        seen = self.view_of(self._get(name), zones)["visible"]
         already = self.explored_tiles.get(name, set())
         new_tiles = seen - already
         if not new_tiles:
@@ -716,7 +848,7 @@ class GameServer:
         events = []
         zones = self._sight_zones()
         for c in self.combatants:
-            if c.pos and (c.is_pc or c.name in self.player_move_locks):
+            if self._is_tracked(c):
                 events += self._update_explored(c.name, c.pos, zones)
         return events
 
@@ -892,6 +1024,13 @@ class GameServer:
         Returns:
             A list of raw event/snapshot dicts (no ``seq`` stamps yet).
         """
+        # Whatever the intent was, a player whose character now sees
+        # something else is sent the new view.
+        return self._handle_intent(intent) + self._view_events()
+
+    def _handle_intent(self, intent: dict) -> list[dict]:
+        """process_intent() without the views: the intent, its undo step,
+        the fog record."""
         action = intent.get("action")
         if action == "undo":
             return self._undo()

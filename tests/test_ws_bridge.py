@@ -82,6 +82,15 @@ async def dm_hello(ws):
     return ack, snapshot
 
 
+async def next_message(ws):
+    """The next message that is not the player's own view being refreshed
+    (a view is sent whenever it changes, e.g. once the player is connected)."""
+    while True:
+        msg = json.loads(await ws.recv())
+        if msg.get("action") != "view_updated":
+            return msg
+
+
 async def player_hello(ws, name="Alice"):
     """Send player hello and return the hello_ack + initial snapshot."""
     await ws.send(json.dumps({"type": "hello", "role": "player", "name": name}))
@@ -452,7 +461,7 @@ def test_player_move_blocked_when_locked(bridge, ws_server):
             await ws.send(
                 json.dumps({"action": "move_token", "name": "Thorin", "pos": [1, 1]})
             )
-            return json.loads(await ws.recv())
+            return await next_message(ws)
 
     msg = run(_test())
     assert msg["type"] == "error"
@@ -471,7 +480,7 @@ def test_player_move_allowed_when_unlocked(bridge, ws_server):
             await ws.send(
                 json.dumps({"action": "move_token", "name": "Thorin", "pos": [2, 3]})
             )
-            return json.loads(await ws.recv())
+            return await next_message(ws)
 
     msg = run(_test())
     assert msg["type"] == "event"

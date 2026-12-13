@@ -187,7 +187,7 @@ def test_player_out_of_sight_of_a_lit_area_sees_no_glow_at_all():
 
 
 def sighted_player(monkeypatch):
-    from Core import map_manager
+    from Core import server as server_module
     from Core.combatant import Combatant
 
     server = GameServer(snapshot_interval=0)
@@ -199,13 +199,15 @@ def sighted_player(monkeypatch):
     m = MapManager(server, "", map_data=[[1, 1, 1, 3, 1, 1, 1, 1]])
     m._player_name = "Alice"
     calls = []
-    real = map_manager.compute_vision
+    real = server_module.compute_vision
 
     def counting(*args, **kwargs):
         calls.append(args[1])
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(map_manager, "compute_vision", counting)
+    # A view is worked out in one place, GameServer.view_of(); the map only
+    # takes it.  (Here the map's own server stands in for the DM's.)
+    monkeypatch.setattr(server_module, "compute_vision", counting)
     return m, server, calls
 
 

@@ -19,6 +19,7 @@ from typing import Callable
 import websockets
 
 from Core.combatant import DEFAULT_SIGHT_RADIUS, Combatant
+from Core.protocol import decode_view
 
 
 class PlayerClient:
@@ -174,6 +175,8 @@ class PlayerClient:
         self._first_snapshot_ready.set()
         if "chat_log" in state:  # only in the snapshot made for this player
             self.server.chat_log = {self.name: list(state["chat_log"])}
+        if "view" in state:  # the same: what this player's character sees
+            self.server.player_view = decode_view(state["view"])
         self.server.active_index = state.get("active_index", 0)
         self.server.turn = state.get("turn", 1)
         self.server.door_states = self._parse_key_dict(state.get("door_states", {}))
@@ -351,6 +354,12 @@ class PlayerClient:
         elif action == "explored_updated":
             new_tiles = {tuple(t) for t in event.get("new_tiles", [])}
             self.server.explored_tiles.setdefault(self.name, set()).update(new_tiles)
+
+        elif action == "view_updated":
+            # What this player's character sees right now, as the DM's
+            # server worked it out; the map draws from it.
+            if event.get("target") == self.name:
+                self.server.player_view = decode_view(event.get("view"))
 
         elif action == "visibility_radius_changed":
             self.server.visibility_radius = event.get("radius", DEFAULT_SIGHT_RADIUS)

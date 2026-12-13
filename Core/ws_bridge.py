@@ -371,6 +371,9 @@ class WSBridge:
 
     def _on_server_event(self, event: dict):
         """Sync callback registered with server.subscribe(). Runs on the asyncio thread."""
+        if event.get("type") == "snapshot":
+            self._send_snapshot(event)
+            return
         action = event.get("action")
         if action == "identity_claimed":
             # Update the live client record so highlight_tile injections use the new color
@@ -411,13 +414,40 @@ class WSBridge:
             roller = event.get("from")
             if roller and roller != "DM":
                 self._loop.create_task(self._send_to_player(message, roller))
-        elif action == "explored_updated":
-            # Only the named player needs their own explored-tile delta
+        elif action in ("explored_updated", "view_updated"):
+            # Only the named player gets what their own character has
+            # explored and what it sees right now
             target = event.get("target")
             if target:
                 self._loop.create_task(self._send_to_player(json.dumps(event), target))
         else:
             self._loop.create_task(self._broadcast(json.dumps(event)))
+
+    def _send_snapshot(self, snapshot: dict):
+        """A snapshot goes to each player with that player's own part in it
+        (explored tiles, current view, chat, tiles to forget) and nobody
+        else's; a DM connection gets it as the server made it.
+
+        The messages are built here and now, while the state is the one the
+        snapshot describes; only the sending is left for later."""
+        messages = []
+        for ws, info in list(self._clients.items()):
+            if info.get("role") == "player":
+                personal = self.server.personal_snapshot(snapshot, info.get("name"))
+                messages.append((ws, json.dumps(personal)))
+            else:
+                messages.append((ws, json.dumps(snapshot)))
+        if messages:
+            self._loop.create_task(self._send_each(messages))
+
+    async def _send_each(self, messages: list):
+        """Send each (connection, message) pair; drop connections that fail."""
+        results = await asyncio.gather(
+            *(ws.send(message) for ws, message in messages), return_exceptions=True
+        )
+        for (ws, _message), result in zip(messages, results):
+            if isinstance(result, Exception):
+                self._connections.discard(ws)
 
     async def _broadcast(self, message: str):
         if not self._connections:

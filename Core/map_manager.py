@@ -5,7 +5,7 @@ from Core.log_utils import log_msg
 from Core.aoe import AOE_COLOR_NAMES, DARKNESS, MAGICAL_LIGHT, ZONE_LABELS
 from Core.aoe import aoe_tiles as _aoe_tiles, is_active_darkness
 from Core.aoe import is_active_magical_light, sight_zones, zone_signature
-from Core.los import compute_los, compute_vision, hidden_darkness, in_range
+from Core.los import compute_los, hidden_darkness, in_range
 from Core.dice_mat import DiceMat, draw_toolbar_icon as _draw_dice_icon
 from Core.ruler import draw_measurement, grid_distance_feet
 import math
@@ -217,6 +217,9 @@ class MapManager:
         self._pending_forget: list = []
         # What the current LOS set was computed from; None = compute it again.
         self._los_signature: tuple | None = None
+        # The view (from the DM's server) that the sight state was last
+        # derived from; see _update_los().
+        self._view_applied: dict | None = None
         # Darkness zones in effect: tile set per zone, their union, and what
         # they were computed from (see _darkness_now()).
         self._darkness_key: tuple | None = None
@@ -2059,7 +2062,16 @@ class MapManager:
         return changed
 
     def _update_los(self):
-        """Recompute the current LOS set from the player's token position."""
+        """Bring what the player's character sees up to date.
+
+        The view itself (tiles in sight, their light levels, the face of the
+        Darkness looked at) is not worked out here: it comes from the DM's
+        server, which sends it whenever it changes (``server.player_view``
+        on the player's mirror).  This takes it and derives what the drawing
+        needs: the explored tiles, the memory of doors, how Darkness is
+        painted.  A map with no DM server behind it (a test, a map run on its
+        own) gets the view from the same function the server uses.
+        """
         self._apply_forgotten_tiles()
         if not self.map_data or not self._player_name:
             self._current_los = set()
@@ -2089,58 +2101,26 @@ class MapManager:
         los_origin = [token.pos[0] + s // 2, token.pos[1] + s // 2]
 
         darkness = self._darkness_now()
-        lights = self.server.all_lights()  # placed and carried
         true_sight = token.true_sight_range()
         hidden = hidden_darkness(darkness, los_origin, true_sight)
 
-        # Sight only changes when one of these does; this runs every frame,
-        # so everything below is skipped while they stay the same.
-        signature = (
-            id(self.map_data),
-            tuple(los_origin),
-            self.server.unaided_sight_for(token),
-            tuple(sorted(self.server.door_states.items())),
-            tuple(sorted(self.server.iron_door_states.items())),
-            tuple(sorted(self.server.secret_door_states.items())),
-            tuple(
-                (tuple(ls["pos"]), ls.get("radius", 4))
-                for ls in lights
-                if ls.get("pos")
-            ),
-            self._darkness_key,
-            true_sight,
-        )
-        if signature == self._los_signature:
+        view = self.server.player_view
+        if view is None:  # no DM server behind this map
+            view = self.server.view_of(token, map_grid=self.map_data)
+
+        # This runs every frame; everything below is skipped while the view
+        # is the one already taken and what is derived from it locally (the
+        # painting of Darkness) has nothing new to go by.
+        signature = (tuple(los_origin), self._darkness_key, true_sight)
+        if view is self._view_applied and signature == self._los_signature:
             return
-        # Sight is gated by the door states this player last saw (the lights'
-        # spread follows the true ones).  Seeing a door updates that memory,
-        # which can change what is in sight (a door remembered open that is
-        # now shut), so repeat until nothing changes: a stale memory must
-        # never leak tiles into the explored set.
-        for _ in range(8):
-            levels = {}
-            los, dark_seen = compute_vision(
-                self.map_data,
-                los_origin,
-                self.server.unaided_sight_for(token),
-                lights,
-                self._player_door_states,
-                self._player_iron_door_states,
-                self._player_secret_door_states,
-                light_door_states=(
-                    self.server.door_states,
-                    self.server.iron_door_states,
-                    self.server.secret_door_states,
-                ),
-                darkness=darkness,
-                true_sight_radius=true_sight,
-                levels=levels,
-                light_zones=self._light_zones,
-            )
-            if not self._learn_door_states(los):
-                break
+        los = set(view["visible"])
+        dark_seen = view["dark_seen"]
+        # The doors in sight are remembered as they are now.
+        self._learn_door_states(los)
+        self._view_applied = view
         self._current_los = los
-        self._light_levels = levels
+        self._light_levels = dict(view["levels"])
         self._darkness_hidden = hidden
         self._blind = tuple(los_origin) in hidden
         # A zone the player is looking at is painted whole, except what

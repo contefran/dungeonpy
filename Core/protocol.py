@@ -82,6 +82,53 @@ def validate_intent(intent: dict) -> tuple[bool, str | None]:
 
 
 # ---------------------------------------------------------------------------
+# A character's view, on the wire
+# ---------------------------------------------------------------------------
+# What a character sees right now is worked out by the DM's server and sent
+# to that player only ("view_updated" events, and "view" in a snapshot made
+# for that player).  In memory a view is
+#     {"visible": frozenset of (col, row), "dark_seen": frozenset of (col, row),
+#      "levels": {(col, row): light level}}
+# (see GameServer.view_of).  On the wire the tiles are flat lists of numbers,
+# and only the light levels below 1 are listed: a tile in sight that is not
+# listed is fully lit.
+
+EMPTY_VIEW = {"visible": frozenset(), "dark_seen": frozenset(), "levels": {}}
+
+
+def encode_view(view: dict) -> dict:
+    """A view as JSON-compatible lists."""
+    levels = view["levels"]
+    dim = []
+    for tile in sorted(view["visible"]):
+        level = levels.get(tile, 1.0)
+        if level < 1.0:
+            dim += [tile[0], tile[1], round(level, 3)]
+    return {
+        "visible": [v for tile in sorted(view["visible"]) for v in tile],
+        "dim": dim,
+        "dark_seen": [v for tile in sorted(view["dark_seen"]) for v in tile],
+    }
+
+
+def decode_view(data) -> dict:
+    """The reverse of ``encode_view()``.  Junk decodes to an empty view."""
+    try:
+        flat = data["visible"]
+        visible = frozenset(zip(flat[0::2], flat[1::2]))
+        dark = data.get("dark_seen", [])
+        dark_seen = frozenset(zip(dark[0::2], dark[1::2]))
+        levels = dict.fromkeys(visible, 1.0)
+        dim = data.get("dim", [])
+        for col, row, level in zip(dim[0::3], dim[1::3], dim[2::3]):
+            if (col, row) in levels:
+                levels[(col, row)] = float(level)
+    except (TypeError, KeyError, ValueError, AttributeError):
+        return dict(EMPTY_VIEW)
+    return {"visible": visible, "dark_seen": dark_seen, "levels": levels}
+
+
+# ---------------------------------------------------------------------------
 # Message factories
 # ---------------------------------------------------------------------------
 
