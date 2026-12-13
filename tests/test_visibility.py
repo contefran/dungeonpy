@@ -6,7 +6,7 @@ import pygame
 import pytest
 
 from Core.aoe import DARKNESS
-from Core.combatant import Combatant
+from Core.combatant import DAYLIGHT_SIGHT_RADIUS, Combatant
 from Core.los import compute_vision
 from Core.map_manager import MapManager
 from Core.player_client import PlayerClient
@@ -73,7 +73,7 @@ def test_light_through_an_open_door_shows_only_what_it_falls_on():
     assert (7, 2) not in visible and (6, 1) not in visible  # the unlit room
 
 
-def test_on_a_lit_map_the_sight_radius_works_as_before():
+def test_a_radius_of_its_own_lets_a_viewer_see_without_light():
     visible, _ = compute_vision(CORRIDOR, (0, 0), 3)
     assert cols(visible) == [0, 1, 2, 3]
 
@@ -124,12 +124,16 @@ def test_a_map_is_dark_until_the_dm_lights_it(server):
     assert server.get_snapshot()["state"]["map_lit"] is True
 
 
-def test_unaided_sight_is_nothing_on_a_dark_map_and_the_radius_on_a_lit_one(server):
+def test_unaided_sight_is_nothing_on_a_dark_map_and_unlimited_on_a_lit_one(server):
     alice = server.combatants[0]
     assert server.unaided_sight_for(alice) == 0
     assert server.sight_radius_for(alice) == server.visibility_radius  # unchanged
     do(server, "set_map_lit", lit=True)
-    assert server.unaided_sight_for(alice) == server.visibility_radius
+    # Daylight: farther than any map, whatever the radius sliders say
+    assert server.unaided_sight_for(alice) == DAYLIGHT_SIGHT_RADIUS == 100
+    do(server, "set_visibility_radius", radius=3)
+    do(server, "update_combatant", name="Alice", fields={"sight_radius": 2})
+    assert server.unaided_sight_for(alice) == 100
 
 
 def test_on_a_dark_map_only_lit_tiles_are_explored(server):
@@ -146,14 +150,14 @@ def test_lighting_the_map_reveals_it_and_undo_takes_that_back(server):
     do(server, "set_map_lit", lit=False)
     do(server, "place_token", name="Alice", pos=[0, 0])
     events = do(server, "set_map_lit", lit=True)
-    assert explored(server) == list(range(11))
+    assert explored(server) == list(range(12))  # the whole corridor
     assert any(e.get("action") == "explored_updated" for e in events)
 
     undone = do(server, "undo")
     assert server.map_lit is False and explored(server) == []
     assert undone[-1]["label"] == "light the map"
     state = next(e for e in undone if e.get("type") == "snapshot")["state"]
-    assert state["map_lit"] is False and len(state["forget_tiles"]["Alice"]) == 11
+    assert state["map_lit"] is False and len(state["forget_tiles"]["Alice"]) == 12
 
 
 def test_lighting_survives_a_save_but_a_new_map_starts_dark(server, tmp_path):
@@ -225,11 +229,11 @@ def test_player_sight_follows_the_map_being_lit_and_darkened():
     assert mm._current_los == set()
     mm.server.map_lit = True
     mm._update_los()
-    assert cols(mm._current_los) == list(range(11))
+    assert cols(mm._current_los) == list(range(12))  # the whole corridor
     mm.server.map_lit = False
     mm._update_los()
     assert mm._current_los == set()
-    assert cols(mm._explored_tiles) == list(range(11))  # remembered
+    assert cols(mm._explored_tiles) == list(range(12))  # remembered
 
 
 def test_minimap_fog_follows_the_map_seen_shadowed_remembered_never_seen():

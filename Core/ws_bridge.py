@@ -7,7 +7,7 @@ on the asyncio event loop thread, eliminating shared-state races without locking
 Handshake (every new connection must complete this before sending intents):
 
   Client → Server:  {"type": "hello", "role": "dm"|"player",
-                      "name": "...", "password": "..."}   # password only for dm
+                      "name": "...", "password": "..."}   # if the session has one
   Server → Client:  {"type": "hello_ack", "ok": true, "role": "..."}
                  OR {"type": "hello_ack", "ok": false, "reason": "..."}  → connection closed
   Server → Client:  <initial snapshot>
@@ -16,13 +16,20 @@ Permission model:
   - DM connections (or in-process GUI submits): all intents allowed.
   - Player connections: only "select", "clear_selection", "move_token"
     (own token, and only when DM has unlocked that player).
-  - If password is None on the server, DM role is accepted without a password
-    (used for --mode both / local play / tests).
+  - The session password, when the DM set one, is asked of every player
+    before anything else is sent to it.  If it is None, players are accepted
+    without one (local play / tests).
+  - A DM over the network is refused, unless the bridge was given a separate
+    dm_password, and then that is the password such a connection must give.
+    The application never sets one: its own tracker and map submit in-process.
+    The session password is known to the players, so it must never be what
+    opens the DM role.
 
 Queue items are (ws, intent) tuples.  ws=None means in-process (always allowed).
 """
 
 import asyncio
+import hmac
 import json
 import random
 import threading
@@ -40,11 +47,18 @@ class WSBridge:
         port: int = 8765,
         password: str | None = None,
         ssl_context=None,
+        dm_password: str | None = None,
     ):
+        if dm_password and dm_password == password:
+            raise ValueError(
+                "the DM password must differ from the session password, "
+                "which the players know"
+            )
         self.server = server
         self.host = host
         self.port = port  # updated to actual OS-assigned port after start()
-        self._password = password
+        self._password = password  # asked of players; None = open session
+        self._dm_password = dm_password  # None = no DM over the network at all
         self._ssl_context = ssl_context
         self._connections: set = set()
         self._clients: dict = {}  # ws → {"role": str, "name": str}
@@ -93,6 +107,13 @@ class WSBridge:
         if self._loop and self._stop_event:
             self._loop.call_soon_threadsafe(self._stop_event.set)
 
+    @staticmethod
+    def _password_matches(given, expected: str) -> bool:
+        """True if *given* (whatever the client sent) is the password *expected*."""
+        if not isinstance(given, str):
+            return False
+        return hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8"))
+
     # ------------------------------------------------------------------
     # Per-connection handler
     # ------------------------------------------------------------------
@@ -126,14 +147,29 @@ class WSBridge:
         color = hello.get("color", "red")
 
         # Step 2: validate
+        # The password comes first: nothing about the session, not even
+        # whether a name is taken, reaches a connection that does not have it.
+        given = hello.get("password")
         if role == "dm":
-            if self._password and hello.get("password") != self._password:
-                await ws.send(
-                    json.dumps(
-                        {"type": "hello_ack", "ok": False, "reason": "wrong password"}
-                    )
-                )
-                return
+            # Never the session password: the players know that one.
+            if not self._dm_password:
+                refusal = "DM connections over the network are disabled"
+            elif not self._password_matches(given, self._dm_password):
+                refusal = "wrong password"
+            else:
+                refusal = None
+        elif self._password and not self._password_matches(given, self._password):
+            refusal = "wrong password"
+        else:
+            refusal = None
+        if refusal:
+            await ws.send(
+                json.dumps({"type": "hello_ack", "ok": False, "reason": refusal})
+            )
+            return
+
+        if role == "dm":
+            pass  # its password was all a remote DM had to show
         elif role == "player":
             taken = any(
                 c["role"] == "player" and c["name"] == name

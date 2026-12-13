@@ -48,7 +48,7 @@ def test_from_inside_nothing_is_seen_at_all():
 def test_true_sight_sees_as_if_the_zone_were_not_there():
     for origin in ((0, 0), (5, 0)):
         visible, dark_seen = compute_vision(
-            CORRIDOR, origin, 20, darkness=ZONE, true_sight=True
+            CORRIDOR, origin, 20, darkness=ZONE, true_sight_radius=20
         )
         assert cols(visible) == list(range(12))
         assert dark_seen == set()
@@ -58,11 +58,13 @@ def test_a_light_inside_darkness_lights_nothing():
     light = [{"pos": [5, 0], "radius": 6}]
     visible, _ = compute_vision(CORRIDOR, (0, 0), 2, light, darkness=ZONE)
     assert cols(visible) == [0, 1, 2]
-    # ...not even for True Sight: the light is swallowed, whoever looks
+    # ...not even for True Sight: the light is swallowed, whoever looks.
+    # A True Sight of 7 tiles sees the whole zone (its own sight, in the
+    # dark), but nothing past it: the tiles there would need that light.
     visible, _ = compute_vision(
-        CORRIDOR, (0, 0), 2, light, darkness=ZONE, true_sight=True
+        CORRIDOR, (0, 0), 2, light, darkness=ZONE, true_sight_radius=7
     )
-    assert cols(visible) == [0, 1, 2]
+    assert cols(visible) == [0, 1, 2, 3, 4, 5, 6, 7]
 
 
 def test_light_does_not_pass_through_darkness():
@@ -71,12 +73,20 @@ def test_light_does_not_pass_through_darkness():
     assert {(2, 0), (3, 0)} <= lit_without
     visible, _ = compute_vision(CORRIDOR, (0, 0), 1, light, darkness=ZONE)
     assert cols(visible) == [0, 1]
-    # True Sight looks through the zone and sees the lit tiles behind it,
-    # but the tiles inside it stay unlit.
+    # True Sight reaching across the zone looks through it and sees the lit
+    # tiles behind it...
     visible, _ = compute_vision(
-        CORRIDOR, (0, 0), 1, light, darkness=ZONE, true_sight=True
+        CORRIDOR, (0, 0), 1, light, darkness=ZONE, true_sight_radius=7
     )
-    assert cols(visible) == [0, 1, 8, 9, 10, 11]
+    assert cols(visible) == list(range(12))
+    # ...but one that ends inside the zone is stopped by the rest of it.
+    visible, dark_seen = compute_vision(
+        CORRIDOR, (0, 0), 1, light, darkness=ZONE, true_sight_radius=5
+    )
+    assert cols(visible) == [0, 1, 2, 3, 4, 5]
+    # In the dark, the Darkness past one's sight is not seen as a black face
+    # either: unlit, it cannot be told from the dark around it.
+    assert dark_seen == set()
 
 
 def test_a_light_on_the_near_side_still_works():
@@ -121,11 +131,16 @@ def server(tmp_path):
     map_file = tmp_path / "map.txt"
     map_file.write_text("1" * 12 + "\n")
     srv.process_intent({"action": "load_map", "path": str(map_file)})
-    srv.map_lit = True  # daylight, so that only the Darkness limits sight
+    # A dark map, and Alice sees 10 tiles by Darkvision: within them only the
+    # Darkness limits her sight (so these also show that it stops Darkvision).
+    srv.visibility_radius = 10
     srv.process_intent(
         {
             "action": "add_combatant",
-            "combatant": {"name": "Alice", "initiative": 10, "hp": 10, "is_pc": True},
+            "combatant": {
+                "name": "Alice", "initiative": 10, "hp": 10, "is_pc": True,
+                "darkvision": True,
+            },
         }
     )
     return srv
@@ -185,7 +200,8 @@ def test_true_sight_explores_through_darkness(server):
     do(server, "place_token", name="Alice", pos=[0, 0])
     assert explored(server) == [0, 1, 2, 3]
     do(server, "update_combatant", name="Alice", fields={"conditions": [TRUE_SIGHT]})
-    assert explored(server) == list(range(11))
+    # the whole corridor: True Sight reaches 24 tiles, in the dark as well
+    assert explored(server) == list(range(12))
 
 
 def test_see_invisible_does_not_see_through_darkness(server):
@@ -217,9 +233,13 @@ def test_player_mirror_applies_an_aoe_update():
 
 def player_map(pos, conditions=(), hidden=False, color=DARKNESS):
     mirror = GameServer(snapshot_interval=0)
-    mirror.map_lit = True  # daylight, so that only the Darkness limits sight
+    # Dark map, Darkvision 10 tiles: within them only the Darkness limits sight
+    mirror.visibility_radius = 10
     mirror.combatants.append(
-        Combatant("Alice", 10, pos=list(pos), is_pc=True, conditions=list(conditions))
+        Combatant(
+            "Alice", 10, pos=list(pos), is_pc=True, conditions=list(conditions),
+            darkvision=True,
+        )
     )
     mirror.combatants.append(Combatant("Wraith", 5, pos=[5, 0]))  # inside the zone
     mirror.aoe_areas = [{"id": 1, "hidden": hidden, **{**DARK_AOE, "color": color}}]
@@ -273,7 +293,7 @@ def test_player_with_true_sight_sees_into_the_zone():
     mm = player_map((0, 0), conditions=[TRUE_SIGHT])
     assert (5, 0) in mm._current_los
     assert mm._dark_shown == set()
-    assert mm._sees_through_darkness()
+    assert mm._darkness_hidden == frozenset()  # sees through all of it
 
 
 def test_player_is_not_affected_by_hidden_darkness_or_a_black_aoe():

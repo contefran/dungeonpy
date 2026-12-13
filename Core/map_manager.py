@@ -5,8 +5,7 @@ from Core.log_utils import log_msg
 from Core.aoe import AOE_COLOR_NAMES, DARKNESS, MAGICAL_LIGHT, ZONE_LABELS
 from Core.aoe import aoe_tiles as _aoe_tiles, is_active_darkness
 from Core.aoe import is_active_magical_light, sight_zones, zone_signature
-from Core.combatant import TRUE_SIGHT
-from Core.los import compute_los, compute_vision
+from Core.los import compute_los, compute_vision, hidden_darkness, in_range
 from Core.dice_mat import DiceMat, draw_toolbar_icon as _draw_dice_icon
 from Core.ruler import draw_measurement, grid_distance_feet
 import math
@@ -50,6 +49,21 @@ def _aoe_remove_rect(aoe: dict, ts: int, ox: int, oy: int) -> "pygame.Rect":
     """Return the screen rect of the "×" remove button for *aoe*."""
     ac, ar = aoe["anchor"]
     return pygame.Rect(int(ac * ts + ox) - 8, int(ar * ts + oy) - 8, 16, 16)
+
+
+def _light_handle_rect(pos, ts: int, ox: int, oy: int) -> "pygame.Rect":
+    """Return the screen rect of the handle of the light on tile *pos*: a
+    16 px disc in the middle of its tile (drag to move, click to remove)."""
+    cx = pos[0] * ts + ox + ts // 2
+    cy = pos[1] * ts + oy + ts // 2
+    return pygame.Rect(cx - 8, cy - 8, 16, 16)
+
+
+def _light_switch_rect(pos, ts: int, ox: int, oy: int) -> "pygame.Rect":
+    """Return the screen rect of the on/off button of the light on tile
+    *pos*: beside its handle, as the eye sits beside an AoE's ×."""
+    handle = _light_handle_rect(pos, ts, ox, oy)
+    return pygame.Rect(handle.right + 2, handle.top, 16, 16)
 
 
 def _aoe_hide_rect(aoe: dict, ts: int, ox: int, oy: int) -> "pygame.Rect":
@@ -133,6 +147,11 @@ class MapManager:
             0.0,
             0.0,
         ]  # current preview anchor during drag
+        # Placed light whose handle is held down (DM): a drag moves it, a
+        # plain click removes it.  Decided on release, like the AoE handle.
+        self._dragging_light: dict | None = None
+        self._dragging_light_start: tuple = (0, 0)  # mouse px at press
+        self._dragging_light_committed: bool = False  # moved past the threshold
         self._rotating_aoe: dict | None = None  # AoE being rotation-dragged
         self._rotating_aoe_start: tuple = (
             0,
@@ -207,8 +226,11 @@ class MapManager:
         self._darkness_cancelled: frozenset = frozenset()
         self._light_zones: list = []
         self._darkness_all: frozenset = frozenset()
-        # Player without True Sight: tiles to paint as solid darkness — every
-        # tile of each zone the player is looking at (or standing in).
+        # Darkness tiles this player does not see through: all of them, or
+        # with True Sight those beyond its range.  Empty for the DM.
+        self._darkness_hidden: frozenset = frozenset()
+        # Tiles to paint as solid darkness on a player's map: the part the
+        # player cannot see through of each zone they are looking at.
         self._dark_shown: set = set()
         # Player without True Sight standing in Darkness: sees nothing, and
         # cannot tell how far the darkness reaches — the whole map goes black.
@@ -409,6 +431,7 @@ class MapManager:
             screen, self.selected_token, self.server.get_active(), (mx, my)
         )
         self.draw_aoe_widgets(screen)
+        self.draw_light_handles(screen, (mx, my))
         self._draw_measure(screen, (mx, my))
         self.draw_minimap(screen)
         if self.ui_font:
@@ -887,14 +910,15 @@ class MapManager:
         A player sees a glow only on the tiles in sight right now: a light is
         not part of what is remembered about an explored area, so it does not
         show through the fog (and neither does one lit or put out since)."""
-        if not self.server.light_sources or not self.map_data:
+        lights = self.server.all_lights()  # placed and carried
+        if not lights or not self.map_data:
             return
         ts = self.tile_size
         tile_surf = pygame.Surface((ts, ts), pygame.SRCALPHA)
         col0, col1, row0, row1 = self._visible_tiles(screen)
         in_sight = self._current_los if self._player_name else None
         darkness = self._darkness_now()  # swallows light: for the DM's view too
-        for ls in self.server.light_sources:
+        for ls in lights:
             pos = ls.get("pos")
             radius = ls.get("radius", 4)
             color = ls.get("color", "warm")
@@ -964,7 +988,6 @@ class MapManager:
         ox, oy = self.offset_x, self.offset_y
         is_dm = self._player_name is None
 
-        sees_darkness = self._sees_through_darkness()
         self._darkness_now()  # the cancelled tiles, for the two zones below
 
         def _paint(aoe_dict):
@@ -991,6 +1014,11 @@ class MapManager:
                 tiles -= self._darkness_cancelled
                 if is_active_magical_light(aoe_dict) and not is_dm:
                     tiles &= self._current_los
+                if is_active_darkness(aoe_dict) and not is_dm:
+                    # The overlay only where this player sees through the
+                    # zone (True Sight, within its range); the rest of it is
+                    # solid blackness: _draw_darkness().
+                    tiles -= self._darkness_hidden
             for c, r in tiles:
                 screen.blit(surf, (c * ts + ox, r * ts + oy))
 
@@ -1004,8 +1032,6 @@ class MapManager:
             hidden = aoe.get("hidden", False)
             if hidden and not is_dm and aoe.get("owner") != self._player_name:
                 continue  # hidden AoEs invisible to players who don't own them
-            if is_active_darkness(aoe) and not sees_darkness:
-                continue  # shown as solid blackness instead: _draw_darkness()
             _paint(aoe)
 
         if self._dragging_aoe is not None and self._dragging_aoe_committed:
@@ -1020,6 +1046,119 @@ class MapManager:
                     angle=self._aoe_preview_angle,
                 )
             )
+
+    def _light_at_handle(self, mx, my):
+        """The placed light whose handle is under pixel (mx, my), or None.
+        Only the DM has handles, and they react with the SEL tool only;
+        carried lights have none (they are tokens)."""
+        if self._player_name is not None or not self.map_data:
+            return None
+        if self.active_tool != "select":
+            return None  # another tool owns the click (highlight, place, ...)
+        ts, ox, oy = self.tile_size, self.offset_x, self.offset_y
+        for light in reversed(self.server.light_sources):  # topmost drawn first
+            pos = light.get("pos")
+            if pos and _light_handle_rect(pos, ts, ox, oy).collidepoint(mx, my):
+                return light
+        return None
+
+    def _light_at_switch(self, mx, my):
+        """The placed light whose on/off button is under pixel (mx, my), or
+        None.  Same conditions as the handle."""
+        if self._player_name is not None or not self.map_data:
+            return None
+        if self.active_tool != "select":
+            return None
+        ts, ox, oy = self.tile_size, self.offset_x, self.offset_y
+        for light in reversed(self.server.light_sources):
+            pos = light.get("pos")
+            if pos and _light_switch_rect(pos, ts, ox, oy).collidepoint(mx, my):
+                return light
+        return None
+
+    def _drag_light(self, mx, my):
+        """Mouse moved while a light handle is held: past the threshold it
+        becomes a move (before that, a release is a click: remove)."""
+        if self._dragging_light is not None and not self._dragging_light_committed:
+            sx, sy = self._dragging_light_start
+            if math.hypot(mx - sx, my - sy) > 4:
+                self._dragging_light_committed = True
+
+    def _drop_light(self, mx, my):
+        """Mouse released on a held light handle: move the light to the tile
+        under the cursor if it was dragged, remove it if it was just clicked."""
+        light, moved = self._dragging_light, self._dragging_light_committed
+        self._dragging_light = None
+        self._dragging_light_committed = False
+        if light is None:
+            return
+        if not moved:
+            self._submit({"action": "remove_light_source", "pos": light["pos"]})
+            return
+        col = (mx - self.offset_x) // self.tile_size
+        row = (my - self.offset_y) // self.tile_size
+        on_map = 0 <= row < len(self.map_data) and 0 <= col < len(self.map_data[0])
+        if on_map and [col, row] != list(light["pos"]):
+            self._submit(
+                {"action": "move_light_source", "pos": light["pos"], "to": [col, row]}
+            )
+        # dropped off the map, or back on its own tile: nothing happens
+
+    def draw_light_handles(self, screen, mouse_pos=None):
+        """Draw the handle of every placed light (DM only), on top of tokens:
+        a disc in the light's colour with an ×.  The one being dragged
+        follows the cursor, and the tile it would land on is outlined."""
+        if self._player_name is not None or not self.map_data:
+            return
+        ts, ox, oy = self.tile_size, self.offset_x, self.offset_y
+        col0, col1, row0, row1 = self._visible_tiles(screen)
+        for light in self.server.light_sources:
+            pos = light.get("pos")
+            if not pos:
+                continue
+            dragged = light is self._dragging_light and self._dragging_light_committed
+            if dragged and mouse_pos:
+                mx, my = mouse_pos
+                col, row = (mx - ox) // ts, (my - oy) // ts
+                if 0 <= row < len(self.map_data) and 0 <= col < len(self.map_data[0]):
+                    pygame.draw.rect(
+                        screen, (255, 255, 255), (col * ts + ox, row * ts + oy, ts, ts), 2
+                    )
+                center = (mx, my)
+            elif col0 <= pos[0] < col1 and row0 <= pos[1] < row1:
+                center = _light_handle_rect(pos, ts, ox, oy).center
+            else:
+                continue
+            color = light.get("color", "warm")
+            rgb = self._LIGHT_COLORS.get(color, (255, 180, 60))
+            dark = color == "black"
+            is_off = bool(light.get("off"))
+            fill = (45, 45, 55) if dark else rgb
+            if is_off and not dark:
+                fill = tuple(v * 2 // 5 for v in rgb)  # a put-out light: dimmed
+            mark = (255, 255, 255) if dark or is_off else (40, 30, 20)
+            pygame.draw.circle(screen, fill, center, 8)
+            pygame.draw.circle(screen, mark, center, 8, 1)
+            if self._toolbar_font:
+                lbl = self._toolbar_font.render("\u00d7", True, mark)
+                screen.blit(lbl, lbl.get_rect(center=center))
+            if dragged:
+                continue
+            # On/off button beside it: green with a small sun when lit, grey
+            # and struck through when put out (as the eye of a hidden AoE).
+            sx, sy = _light_switch_rect(pos, ts, ox, oy).center
+            white = (255, 255, 255)
+            disc = (90, 90, 110) if is_off else (60, 160, 60)
+            pygame.draw.circle(screen, disc, (sx, sy), 8)
+            pygame.draw.circle(screen, white, (sx, sy), 2)
+            rays = ((0, -5), (4, -3), (5, 0), (4, 3), (0, 5), (-4, 3), (-5, 0), (-4, -3))
+            for dx, dy in rays:
+                inner = (sx + dx * 3 // 5, sy + dy * 3 // 5)
+                pygame.draw.line(screen, white, inner, (sx + dx, sy + dy), 1)
+            if is_off:
+                pygame.draw.line(
+                    screen, (255, 80, 80), (sx - 4, sy - 3), (sx + 4, sy + 3), 2
+                )
 
     def draw_aoe_widgets(self, screen):
         """Draw per-AoE control widgets (×, eye, ↺) on top of tokens."""
@@ -1229,6 +1368,9 @@ class MapManager:
         elif action == "light_source_removed":
             pass  # server.light_sources already updated; rendering picks up on next frame
 
+        elif action in ("light_source_moved", "light_source_switched"):
+            pass  # the same: the light dict already holds the change
+
         elif action == "aoe_added":
             pass  # server.aoe_areas already updated; draw_aoes picks up on next frame
 
@@ -1360,7 +1502,6 @@ class MapManager:
                     "add_object",
                     "remove_object",
                     "add_light",
-                    "remove_light",
                     "add_aoe",
                     "recenter_all",
                 ],
@@ -1446,10 +1587,6 @@ class MapManager:
                 self._picking_light = False
             elif not self._picking_light:
                 self._start_light_picker()
-        elif rects.get("remove_light") and rects["remove_light"].collidepoint(mx, my):
-            self.active_tool = (
-                "select" if self.active_tool == "remove_light" else "remove_light"
-            )
         elif rects.get("add_aoe") and rects["add_aoe"].collidepoint(mx, my):
             if not self._can_place_aoe():
                 return
@@ -1641,18 +1778,6 @@ class MapManager:
                 y2 = int(cy + 11 * math.sin(angle))
                 pygame.draw.line(screen, ic, (x1, y1), (x2, y2), 1)
 
-        # --- Remove Light button (DM only) ---
-        if rects.get("remove_light"):
-            is_rem_light = self.active_tool == "remove_light"
-            bg = (60, 50, 20) if is_rem_light else _BG_INACTIVE
-            pygame.draw.rect(screen, bg, rects["remove_light"], border_radius=4)
-            pygame.draw.rect(screen, _BORDER, rects["remove_light"], 1, border_radius=4)
-            cx, cy = rects["remove_light"].centerx, rects["remove_light"].centery - 6
-            ic = (200, 160, 60) if is_rem_light else _ICON
-            # Crossed-out circle (extinguished light)
-            pygame.draw.circle(screen, ic, (cx, cy), 7, 2)
-            pygame.draw.line(screen, ic, (cx - 5, cy - 5), (cx + 5, cy + 5), 2)
-
         # --- Add AoE button (DM always; player always visible, greyed when no permission) ---
         if rects.get("add_aoe"):
             is_aoe = self.active_tool in ("aoe_place", "aoe_anchor", "aoe_rotate")
@@ -1800,14 +1925,6 @@ class MapManager:
                 screen.blit(
                     surf, (r.x + (r.width - surf.get_width()) // 2, r.bottom - 13)
                 )
-            if rects.get("remove_light"):
-                is_rem_light = self.active_tool == "remove_light"
-                ic = (200, 160, 60) if is_rem_light else _ICON
-                surf = self._toolbar_font.render("LIT-", True, ic)
-                r = rects["remove_light"]
-                screen.blit(
-                    surf, (r.x + (r.width - surf.get_width()) // 2, r.bottom - 13)
-                )
             if rects.get("add_aoe"):
                 is_aoe = self.active_tool in ("aoe_place", "aoe_anchor", "aoe_rotate")
                 is_pick_aoe = self._picking_aoe
@@ -1874,18 +1991,24 @@ class MapManager:
             self._darkness_key = key
         return self._darkness_all
 
-    def _sees_through_darkness(self) -> bool:
-        """The DM always does; a player only with the True Sight condition."""
-        if self._player_name is None:
-            return True
-        me = next(
-            (c for c in self.server.combatants if c.name == self._player_name), None
+    @staticmethod
+    def _in_true_sight(viewer, other) -> bool:
+        """True if *other*'s token is within the range of *viewer*'s True
+        Sight (measured from the tile the viewer sees from)."""
+        reach = viewer.true_sight_range()
+        if not reach or not viewer.pos or not other.pos:
+            return False
+        origin = (viewer.pos[0] + viewer.size // 2, viewer.pos[1] + viewer.size // 2)
+        return any(
+            in_range(origin, (other.pos[0] + dc, other.pos[1] + dr), reach)
+            for dc in range(other.size)
+            for dr in range(other.size)
         )
-        return bool(me) and TRUE_SIGHT in me.conditions
 
     def _draw_darkness(self, screen):
-        """Paint the Darkness zones a player without True Sight is looking at
-        as solid blackness, over the fog: nothing in them can be seen.
+        """Paint the Darkness a player is looking at and cannot see through
+        as solid blackness, over the fog: nothing in it can be seen.  (What
+        True Sight sees through, within its range, gets the overlay instead.)
 
         A player standing in Darkness gets the whole map painted instead:
         from inside there is no telling where the darkness ends, nor any
@@ -1941,6 +2064,7 @@ class MapManager:
         if not self.map_data or not self._player_name:
             self._current_los = set()
             self._dark_shown = set()
+            self._darkness_hidden = frozenset()
             self._blind = False
             self._los_signature = None
             return
@@ -1955,6 +2079,8 @@ class MapManager:
         if not token:
             self._current_los = set()
             self._dark_shown = set()
+            # A player with no token on the map sees through nothing
+            self._darkness_hidden = self._darkness_now()
             self._blind = False
             self._los_signature = None
             return
@@ -1963,7 +2089,9 @@ class MapManager:
         los_origin = [token.pos[0] + s // 2, token.pos[1] + s // 2]
 
         darkness = self._darkness_now()
-        true_sight = TRUE_SIGHT in token.conditions
+        lights = self.server.all_lights()  # placed and carried
+        true_sight = token.true_sight_range()
+        hidden = hidden_darkness(darkness, los_origin, true_sight)
 
         # Sight only changes when one of these does; this runs every frame,
         # so everything below is skipped while they stay the same.
@@ -1976,7 +2104,7 @@ class MapManager:
             tuple(sorted(self.server.secret_door_states.items())),
             tuple(
                 (tuple(ls["pos"]), ls.get("radius", 4))
-                for ls in self.server.light_sources
+                for ls in lights
                 if ls.get("pos")
             ),
             self._darkness_key,
@@ -1995,7 +2123,7 @@ class MapManager:
                 self.map_data,
                 los_origin,
                 self.server.unaided_sight_for(token),
-                self.server.light_sources,
+                lights,
                 self._player_door_states,
                 self._player_iron_door_states,
                 self._player_secret_door_states,
@@ -2005,7 +2133,7 @@ class MapManager:
                     self.server.secret_door_states,
                 ),
                 darkness=darkness,
-                true_sight=true_sight,
+                true_sight_radius=true_sight,
                 levels=levels,
                 light_zones=self._light_zones,
             )
@@ -2013,12 +2141,14 @@ class MapManager:
                 break
         self._current_los = los
         self._light_levels = levels
-        self._blind = not true_sight and tuple(los_origin) in darkness
-        # A zone the player is looking at is painted whole.
+        self._darkness_hidden = hidden
+        self._blind = tuple(los_origin) in hidden
+        # A zone the player is looking at is painted whole, except what
+        # True Sight sees through.
         self._dark_shown = set()
         for zone in self._darkness_zones:
             if zone & dark_seen:
-                self._dark_shown |= zone
+                self._dark_shown |= zone & hidden
 
         # Accumulate into local explored set (server is authoritative but this keeps
         # rendering smooth without waiting for the server round-trip)
@@ -2255,7 +2385,7 @@ class MapManager:
                     )
                     if viewer and (
                         "See-invisible" in viewer.conditions
-                        or TRUE_SIGHT in viewer.conditions
+                        or self._in_true_sight(viewer, c)
                     ):
                         show_faded = True  # player with see-invis: show faded
                     else:
@@ -2605,7 +2735,11 @@ class MapManager:
                 elif event.type == pygame.MOUSEBUTTONDOWN:
                     if event.button == 1:
                         self.handle_click(event.pos, 1)
-                        if self._dragging_aoe is None and self._rotating_aoe is None:
+                        if (
+                            self._dragging_aoe is None
+                            and self._rotating_aoe is None
+                            and self._dragging_light is None
+                        ):
                             self.start_drag(*event.pos)
                     elif event.button == 3:
                         if self._ruler_start is not None:
@@ -2652,6 +2786,8 @@ class MapManager:
                                 )
                             self._dragging_aoe = None
                             self._dragging_aoe_committed = False
+                        elif self._dragging_light is not None:
+                            self._drop_light(*event.pos)
                         else:
                             self.drop_token(*event.pos)
                     elif event.button == 3:
@@ -2661,6 +2797,7 @@ class MapManager:
                     self.update_panning(event.pos)
                     self.drag_token(*event.pos)
                     mx, my = event.pos
+                    self._drag_light(mx, my)
                     if self.active_tool == "aoe_rotate" and self._aoe_anchor:
                         ac, ar = self._aoe_anchor
                         cx = ac * self.tile_size + self.offset_x
@@ -2831,6 +2968,26 @@ class MapManager:
                     self._dragging_aoe_anchor = list(aoe["anchor"])
                     return
 
+        # Light handle (DM) — a drag moves the light, a click removes it;
+        # which of the two is decided on release.
+        if button == 1:
+            light = self._light_at_switch(mx, my)
+            if light is not None:  # on/off: at once, like the AoE's eye
+                self._submit(
+                    {
+                        "action": "set_light_source_on",
+                        "pos": light["pos"],
+                        "on": bool(light.get("off")),
+                    }
+                )
+                return
+            light = self._light_at_handle(mx, my)
+            if light is not None:
+                self._dragging_light = light
+                self._dragging_light_start = (mx, my)
+                self._dragging_light_committed = False
+                return
+
         # AoE placement tools
         if button == 1 and self.active_tool == "aoe_place":
             if self._pending_aoe:
@@ -2916,15 +3073,6 @@ class MapManager:
                 )
                 self._pending_light = None
                 self.active_tool = "select"
-            return
-
-        # Remove-light tool — click the source tile to remove it
-        if button == 1 and self.active_tool == "remove_light":
-            for ls in self.server.light_sources:
-                lp = ls.get("pos")
-                if lp and lp[0] == col and lp[1] == row:
-                    self._submit({"action": "remove_light_source", "pos": lp})
-                    break
             return
 
         # Highlight tool — toggle tile and skip all selection/placement logic
@@ -3061,6 +3209,7 @@ class MapManager:
             self.dragging_token is not None
             or self._dragging_aoe is not None
             or self._rotating_aoe is not None
+            or self._dragging_light is not None
         )
 
     def _drop_tile(self, mx, my) -> tuple:

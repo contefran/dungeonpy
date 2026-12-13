@@ -20,10 +20,13 @@ import re
 import time
 from Core.combatant import (
     Combatant,
+    DAYLIGHT_SIGHT_RADIUS,
+    DEFAULT_SIGHT_RADIUS,
     SIGHT_RADIUS_MAX,
     SIGHT_RADIUS_MIN,
-    TRUE_SIGHT,
+    normalize_carried_light,
     normalize_sight_radius,
+    normalize_true_sight_radius,
     normalize_temp_hp,
 )
 from Core.aoe import sight_zones, zone_signature
@@ -55,6 +58,8 @@ UNDOABLE_ACTIONS = frozenset(
         "remove_map_object",
         "add_light_source",
         "remove_light_source",
+        "move_light_source",
+        "set_light_source_on",
         "aoe_add",
         "aoe_update",
         "aoe_remove",
@@ -69,6 +74,8 @@ _SIGHT_ACTIONS = frozenset(
         "toggle_door",
         "add_light_source",
         "remove_light_source",
+        "move_light_source",
+        "set_light_source_on",
         "add_combatant",
         "update_combatant",
         "set_visibility_radius",
@@ -109,6 +116,8 @@ def _describe_intent(intent: dict) -> str:
         "remove_map_object": "remove object",
         "add_light_source": "add light",
         "remove_light_source": "remove light",
+        "move_light_source": "move light",
+        "set_light_source_on": "light or put out a light",
         "aoe_add": "add AoE",
         "aoe_update": "change AoE",
         "aoe_remove": "remove AoE",
@@ -124,6 +133,31 @@ def _explored_in(events: list) -> dict:
                 tuple(t) for t in event["new_tiles"]
             )
     return found
+
+
+def _states_to_json(states: dict) -> dict:
+    """Door or trap states as JSON: ``{(row, col): state}`` → ``{"row,col": state}``."""
+    return {f"{r},{c}": v for (r, c), v in states.items()}
+
+
+def _states_from_json(data) -> dict:
+    """The reverse of ``_states_to_json()``, for a save file.
+
+    A save is edited by hand now and then, so anything that is not a
+    ``"row,col": "open"|"closed"`` pair is left out rather than trusted.
+    """
+    states = {}
+    if not isinstance(data, dict):
+        return states
+    for key, value in data.items():
+        if value not in ("open", "closed"):
+            continue
+        try:
+            row, col = (int(part) for part in str(key).split(","))
+        except ValueError:
+            continue
+        states[(row, col)] = value
+    return states
 
 
 def _load_map_grid(filepath: str) -> list:
@@ -163,15 +197,17 @@ class GameServer:
         player_move_locks: ``{player_name: bool}`` — whether the player may move their token.
         tile_highlights: List of ``{"pos", "color", "owner"}`` highlight dicts.
         map_objects: List of ``{"pos", "icon", "width", "height"}`` decoration dicts.
-        light_sources: List of ``{"pos", "radius", "color", "alpha"}`` light dicts.
+        light_sources: List of ``{"pos", "radius", "color", "alpha"}`` light dicts,
+            the lights placed on the map.  One with ``"off": True`` is put out:
+            it stays where it is but lights nothing (see ``all_lights()``).
         map_grid: 2-D tile grid loaded from the active ``.txt`` map file.
         map_path: Absolute path to the loaded map file.
         map_visible: Whether the map window is currently shown to players.
-        map_lit: False (the default) = a dark map: only what a light falls on
-            is seen.  True = the map is lit (daylight): characters see
-            everything within their sight radius.
-        visibility_radius: Default player LOS radius in tiles (DM-configurable,
-            default 10).  A combatant with its own ``sight_radius`` overrides it.
+        map_lit: False (the default) = a dark map: a character sees what a
+            light falls on, and with Darkvision whatever is within its range.
+            True = the map is lit (daylight): characters see everything in line.
+        visibility_radius: Default Darkvision range in tiles (DM-configurable,
+            default 12).  A combatant with its own ``sight_radius`` overrides it.
         explored_tiles: ``{player_name: {(col, row), ...}}`` — permanently revealed tiles.
     """
 
@@ -227,7 +263,8 @@ class GameServer:
         self.map_path: str | None = None  # absolute path to the loaded .txt map file
         self.map_visible: bool = False  # whether the map window is shown to everyone
         self.map_lit: bool = False  # dark unless the DM lights it (daylight)
-        self.visibility_radius: int = 10  # default LOS radius in tiles (DM-configurable)
+        # Default Darkvision range in tiles (DM-configurable)
+        self.visibility_radius: int = DEFAULT_SIGHT_RADIUS
         self.explored_tiles: dict[str, set] = {}  # {player_name: {(col,row), ...}}
         self._subscribers: list = []
         self._seq: int = 0
@@ -339,14 +376,10 @@ class GameServer:
             "combatants": [c.to_dict() for c in self.combatants],
             "active_index": self.active_index,
             "turn": self.turn,
-            "door_states": {f"{r},{c}": v for (r, c), v in self.door_states.items()},
-            "iron_door_states": {
-                f"{r},{c}": v for (r, c), v in self.iron_door_states.items()
-            },
-            "secret_door_states": {
-                f"{r},{c}": v for (r, c), v in self.secret_door_states.items()
-            },
-            "trap_states": {f"{r},{c}": v for (r, c), v in self.trap_states.items()},
+            "door_states": _states_to_json(self.door_states),
+            "iron_door_states": _states_to_json(self.iron_door_states),
+            "secret_door_states": _states_to_json(self.secret_door_states),
+            "trap_states": _states_to_json(self.trap_states),
             "player_selection_locks": dict(self.player_selection_locks),
             "player_move_locks": dict(self.player_move_locks),
             "player_aoe_locks": dict(self.player_aoe_locks),
@@ -446,8 +479,14 @@ class GameServer:
         self.turn = data.get("turn", 1)
         self.map_path = data.get("map_path")
         self.map_visible = False  # always start hidden on session resume
-        self.visibility_radius = data.get("visibility_radius", 10)
+        self.visibility_radius = data.get("visibility_radius", DEFAULT_SIGHT_RADIUS)
         self.map_lit = bool(data.get("map_lit", False))
+        # Doors and traps: as saved.  A save from before they were stored has
+        # none, which reads as every door shut and every trap unrevealed.
+        self.door_states = _states_from_json(data.get("door_states"))
+        self.iron_door_states = _states_from_json(data.get("iron_door_states"))
+        self.secret_door_states = _states_from_json(data.get("secret_door_states"))
+        self.trap_states = _states_from_json(data.get("trap_states"))
         self.map_objects = list(data.get("map_objects", []))
         self.light_sources = list(data.get("light_sources", []))
         self.aoe_areas = list(data.get("aoe_areas", []))
@@ -474,6 +513,10 @@ class GameServer:
             "map_path": self.map_path,
             "visibility_radius": self.visibility_radius,
             "map_lit": self.map_lit,
+            "door_states": _states_to_json(self.door_states),
+            "iron_door_states": _states_to_json(self.iron_door_states),
+            "secret_door_states": _states_to_json(self.secret_door_states),
+            "trap_states": _states_to_json(self.trap_states),
             "map_objects": list(self.map_objects),
             "light_sources": list(self.light_sources),
             "aoe_areas": list(self.aoe_areas),
@@ -490,18 +533,41 @@ class GameServer:
     # ------------------------------------------------------------------
 
     def sight_radius_for(self, combatant) -> int:
-        """Return the LOS radius for *combatant*: its own, or the default if it has none."""
+        """Return *combatant*'s Darkvision range: its own, or the default if it
+        has none.  Whether it has Darkvision at all is ``combatant.darkvision``."""
         own = getattr(combatant, "sight_radius", None)
         return self.visibility_radius if own is None else own
 
     def unaided_sight_for(self, combatant) -> int:
         """How far *combatant* sees without the help of light, on this map.
 
-        On a lit map that is its sight radius.  On a dark map it is nothing:
-        only what a light falls on is seen.  Use this, not sight_radius_for(),
-        to compute what a character sees.
+        On a lit map that is as far as the map goes (daylight; no character's
+        normal sight is limited).  On a dark map it is its Darkvision range if
+        it has Darkvision, and nothing otherwise: then only what a light falls
+        on is seen.  Use this, not sight_radius_for(), to compute what a
+        character sees.
         """
-        return self.sight_radius_for(combatant) if self.map_lit else 0
+        if self.map_lit:
+            return DAYLIGHT_SIGHT_RADIUS
+        if getattr(combatant, "darkvision", False):
+            return self.sight_radius_for(combatant)
+        return 0
+
+    def carried_lights(self) -> list[dict]:
+        """The lights carried by the tokens on the map, as light sources."""
+        lights = (c.carried_light_source() for c in self.combatants)
+        return [light for light in lights if light]
+
+    def all_lights(self) -> list[dict]:
+        """Every light in effect: the placed sources that are not put out,
+        and the carried ones.  This, not ``light_sources``, is what sight and
+        the glows are made of."""
+        placed = [ls for ls in self.light_sources if not ls.get("off")]
+        return placed + self.carried_lights()
+
+    def _carried_light_signature(self) -> tuple:
+        """Where the carried lights are and how far they reach."""
+        return tuple((tuple(ls["pos"]), ls["radius"]) for ls in self.carried_lights())
 
     def _sight_zones(self) -> dict:
         """The Darkness and Magical Light in effect (see aoe.sight_zones)."""
@@ -532,12 +598,12 @@ class GameServer:
             self.map_grid,
             los_origin,
             self.unaided_sight_for(c),
-            self.light_sources,
+            self.all_lights(),
             self.door_states,
             self.iron_door_states,
             self.secret_door_states,
             darkness=zones["darkness"],
-            true_sight=bool(c) and TRUE_SIGHT in c.conditions,
+            true_sight_radius=c.true_sight_range() if c else 0,
             light_zones=zones["light_zones"],
         )
         already = self.explored_tiles.get(name, set())
@@ -623,10 +689,14 @@ class GameServer:
             return
         action = intent.get("action")
         key = None
-        if action == "update_combatant" and set(intent.get("fields", {})) == {
-            "sight_radius"
-        }:
-            key = ("sight_radius", intent.get("name"))
+        # A range slider being dragged sends a stream of these: one step.
+        fields = set(intent.get("fields", {}))
+        if action == "update_combatant" and fields in (
+            {"sight_radius"},
+            {"true_sight_radius"},
+            {"carried_light"},
+        ):
+            key = (next(iter(fields)), intent.get("name"))
         now = self._clock()
         self._redo_stack.clear()
 
@@ -745,11 +815,15 @@ class GameServer:
         before = self._history_state() if undoable else None
         is_aoe = action in ("aoe_add", "aoe_update", "aoe_remove")
         zones_before = zone_signature(self.aoe_areas) if is_aoe else None
+        carried_before = self._carried_light_signature()
         events = self._apply_intent(intent)
         # An AoE matters to sight only if it changed the Darkness or the
-        # Magical Light in effect.
-        if action in _SIGHT_ACTIONS or (
-            is_aoe and zone_signature(self.aoe_areas) != zones_before
+        # Magical Light in effect.  A token that carries a light changes what
+        # everybody sees when it moves, appears or goes.
+        if (
+            action in _SIGHT_ACTIONS
+            or (is_aoe and zone_signature(self.aoe_areas) != zones_before)
+            or self._carried_light_signature() != carried_before
         ):
             events = events + self._refresh_explored()
 
@@ -912,6 +986,12 @@ class GameServer:
                         value = normalize_sight_radius(value)
                     elif key == "temp_hp":
                         value = normalize_temp_hp(value)
+                    elif key == "darkvision":
+                        value = bool(value)
+                    elif key == "true_sight_radius":
+                        value = normalize_true_sight_radius(value)
+                    elif key == "carried_light":
+                        value = normalize_carried_light(value)
                     if hasattr(c, key):
                         setattr(c, key, value)
                 if "Dead" in c.conditions:
@@ -1253,6 +1333,43 @@ class GameServer:
                 return [{"type": "event", "action": "light_source_added", "light": ls}]
             return []
 
+        if action == "move_light_source":
+            # One step, and the light is never absent in between (a remove
+            # followed by an add would make the players' view flicker).
+            pos, to = intent.get("pos"), intent.get("to")
+            try:
+                to = [int(to[0]), int(to[1])]
+            except (TypeError, ValueError, IndexError):
+                return []
+            if self.map_grid and not (
+                0 <= to[1] < len(self.map_grid) and 0 <= to[0] < len(self.map_grid[0])
+            ):
+                return []  # off the map
+            ls = next((s for s in self.light_sources if s["pos"] == pos), None)
+            if ls is None or to == list(pos):
+                return []
+            ls["pos"] = to
+            return [
+                {"type": "event", "action": "light_source_moved", "pos": pos, "to": to}
+            ]
+
+        if action == "set_light_source_on":
+            # Like remove_light_source, it acts on every light on that tile.
+            pos, on = intent.get("pos"), bool(intent.get("on"))
+            changed = False
+            for ls in self.light_sources:
+                if ls["pos"] == pos and bool(ls.get("off")) == on:
+                    if on:
+                        ls.pop("off", None)
+                    else:
+                        ls["off"] = True
+                    changed = True
+            if not changed:
+                return []
+            return [
+                {"type": "event", "action": "light_source_switched", "pos": pos, "on": on}
+            ]
+
         if action == "remove_light_source":
             pos = intent.get("pos")
             before = len(self.light_sources)
@@ -1365,8 +1482,14 @@ class GameServer:
 
         if action == "load":
             path = intent.get("path")
+            explored = []
             if path:
                 self.load_from_file(path)
-            return [self.get_snapshot()]
+                # The save's record of what each character has seen may be
+                # older than what it sees now (a save edited by hand, or made
+                # under other sight rules): bring it up to date at once, as
+                # the players' maps will on their first frame.
+                explored = self._refresh_explored()
+            return [self.get_snapshot()] + explored
 
         return []  # unknown intent — ignored

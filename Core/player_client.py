@@ -18,7 +18,7 @@ from typing import Callable
 
 import websockets
 
-from Core.combatant import Combatant
+from Core.combatant import DEFAULT_SIGHT_RADIUS, Combatant
 
 
 class PlayerClient:
@@ -30,6 +30,7 @@ class PlayerClient:
         name: str,
         color: str = "red",
         ssl_context=None,
+        password: str | None = None,
     ):
         self.server = server  # local GameServer mirror (read by MapManager)
         self.host = host
@@ -37,6 +38,9 @@ class PlayerClient:
         self.name = name
         self.color = color
         self._ssl_context = ssl_context
+        self._password = password  # the session password, if the DM set one
+        # Why the DM's server turned the connection down (None if it did not).
+        self.reject_reason: str | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ws = None  # current live WebSocket (None when disconnected)
         self._running = True
@@ -86,19 +90,19 @@ class PlayerClient:
                     self._ws = ws
 
                     # Handshake
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "hello",
-                                "role": "player",
-                                "name": self.name,
-                                "color": self.color,
-                            }
-                        )
-                    )
+                    hello = {
+                        "type": "hello",
+                        "role": "player",
+                        "name": self.name,
+                        "color": self.color,
+                    }
+                    if self._password:
+                        hello["password"] = self._password
+                    await ws.send(json.dumps(hello))
                     ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=10.0))
                     if not ack.get("ok"):
-                        print(f"[PlayerClient] Rejected: {ack.get('reason')}")
+                        self.reject_reason = ack.get("reason") or "connection refused"
+                        print(f"[PlayerClient] Rejected: {self.reject_reason}")
                         self._running = False
                         break
 
@@ -190,7 +194,9 @@ class PlayerClient:
         self.server.light_sources = list(state.get("light_sources", []))
         self.server.aoe_areas = list(state.get("aoe_areas", []))
         self.server.player_aoe_locks = dict(state.get("player_aoe_locks", {}))
-        self.server.visibility_radius = state.get("visibility_radius", 10)
+        self.server.visibility_radius = state.get(
+            "visibility_radius", DEFAULT_SIGHT_RADIUS
+        )
         self.server.explored_tiles = {
             self.name: {tuple(t) for t in state.get("explored_tiles", [])}
         }
@@ -318,6 +324,22 @@ class PlayerClient:
             if ls:
                 self.server.light_sources.append(ls)
 
+        elif action == "light_source_moved":
+            pos, to = event.get("pos"), event.get("to")
+            for ls in self.server.light_sources:
+                if ls["pos"] == pos:
+                    ls["pos"] = to
+                    break
+
+        elif action == "light_source_switched":
+            pos, on = event.get("pos"), event.get("on")
+            for ls in self.server.light_sources:
+                if ls["pos"] == pos:
+                    if on:
+                        ls.pop("off", None)
+                    else:
+                        ls["off"] = True
+
         elif action == "light_source_removed":
             pos = event.get("pos")
             self.server.light_sources = [
@@ -329,7 +351,7 @@ class PlayerClient:
             self.server.explored_tiles.setdefault(self.name, set()).update(new_tiles)
 
         elif action == "visibility_radius_changed":
-            self.server.visibility_radius = event.get("radius", 10)
+            self.server.visibility_radius = event.get("radius", DEFAULT_SIGHT_RADIUS)
 
         # selection_changed, selection_cleared, map_loaded, player_connected,
         # player_disconnected, error — no mirror state change needed;

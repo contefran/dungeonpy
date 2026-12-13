@@ -190,14 +190,20 @@ def test_incremental_combatant_updated(client_and_mirror):
 def test_incremental_combatant_updated_carries_sight_radius(client_and_mirror):
     client, mirror = client_and_mirror
     mirror.combatants = [Combatant("Elf", 8, hp=10)]
-    assert mirror.sight_radius_for(mirror.combatants[0]) == 10
+    assert mirror.sight_radius_for(mirror.combatants[0]) == 12  # the default
+    assert mirror.unaided_sight_for(mirror.combatants[0]) == 0  # no Darkvision
     client._apply_incremental(
         {
             "action": "combatant_updated",
-            "combatant": {"name": "Elf", "initiative": 8, "hp": 10, "sight_radius": 18},
+            "combatant": {
+                "name": "Elf", "initiative": 8, "hp": 10, "sight_radius": 18,
+                "darkvision": True,
+            },
         }
     )
     assert mirror.sight_radius_for(mirror.combatants[0]) == 18
+    assert mirror.combatants[0].darkvision is True
+    assert mirror.unaided_sight_for(mirror.combatants[0]) == 18
 
 
 def test_incremental_combatant_added(client_and_mirror):

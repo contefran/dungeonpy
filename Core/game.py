@@ -45,8 +45,8 @@ class Game:
         host: Bind address for DM mode, or DM's IP/hostname for player mode.
         port: WebSocket port (default 8765).
         player_name: Character name — required for player mode.
-        player_color: Token highlight colour for player mode.
-        password: DM session password (prompted at runtime if omitted in DM mode).
+        password: Session password.  DM mode: the one players must give
+            (``None`` = none).  Player mode: the one to give to the DM's server.
         insecure: Skip TLS certificate verification in player mode.
         cert: Path to a custom TLS certificate for DM mode.
         key: Path to the matching TLS private key for DM mode.
@@ -61,7 +61,6 @@ class Game:
         host=None,
         port=8765,
         player_name=None,
-        player_color="red",
         password=None,
         insecure=False,
         cert=None,
@@ -90,7 +89,7 @@ class Game:
         )  # used in player mode to keep main thread alive
 
         if mode == "player":
-            self._init_player(host, port, player_name, player_color, insecure)
+            self._init_player(host, port, player_name, insecure, password)
         else:
             self._init_dm(host, port, password, cert, key)
 
@@ -153,7 +152,7 @@ class Game:
                 mm._ping_sound and mm._ping_sound.play()
             )
 
-    def _init_player(self, host, port, player_name, player_color, insecure):
+    def _init_player(self, host, port, player_name, insecure, password=None):
         """--mode player — remote map-only client; no local files needed."""
         from Core.player_client import PlayerClient
         from Core.player_chat_window import PlayerChatWindow
@@ -181,8 +180,12 @@ class Game:
             host=host,
             port=port,
             name=player_name,
-            color=player_color,
+            # No colour of the player's choosing here: it comes from the
+            # identity claim (token composer), or from the save for a
+            # returning player, right after the handshake.
+            color="",
             ssl_context=ssl_ctx,
+            password=password,
         )
         self._player_chat = PlayerChatWindow(
             player_name=player_name,
@@ -201,13 +204,31 @@ class Game:
         self.player_client.start()  # blocks until handshake or all attempts exhausted
 
         if not self.player_client._running:
-            print("[DungeonPy] Could not connect to the DM server — exiting.")
+            reason = self.player_client.reject_reason
+            if reason:
+                # The server answered and said no (wrong password, name already
+                # connected).  A player started from the launcher has no
+                # console to read, so say it in a window too.
+                print(f"[DungeonPy] The DM's server refused the connection: {reason}.")
+                self._show_error(f"The DM's server refused the connection:\n{reason}.")
+            else:
+                print("[DungeonPy] Could not connect to the DM server — exiting.")
             raise SystemExit(1)
 
         if self.verbose:
             log_msg(f"[Game] Player '{player_name}' connected to {host}:{port}")
 
         self._claim_identity_if_needed(player_name)
+
+    @staticmethod
+    def _show_error(message: str):
+        """Tell the user in a window; never let a missing display hide the exit."""
+        try:
+            import PySimpleGUI as sg
+
+            sg.popup_error(message, title="DungeonPy", keep_on_top=True)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Identity claim (player mode — new adventure)

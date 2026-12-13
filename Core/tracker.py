@@ -22,7 +22,14 @@ import tkinter as tk
 import PySimpleGUI as sg
 from Core.log_utils import log_msg
 from Core.chat_window import ChatWindow
-from Core.combatant import SIGHT_RADIUS_MAX, SIGHT_RADIUS_MIN
+from Core.combatant import (
+    CARRIED_LIGHT_MAX,
+    DEFAULT_SIGHT_RADIUS,
+    DEFAULT_TRUE_SIGHT_RADIUS,
+    SIGHT_RADIUS_MAX,
+    SIGHT_RADIUS_MIN,
+    TRUE_SIGHT,
+)
 
 try:
     from PIL import Image, ImageTk
@@ -210,11 +217,13 @@ class Tracker:
                 self.server.combatants
             ):
                 c = self.server.combatants[self._selected_index]
-                if (
-                    c.name == event.get("combatant", {}).get("name")
-                    and (c.hp, c.temp_hp) != self._form_hit_points
-                ):
-                    self._show_hit_points(c)
+                if c.name == event.get("combatant", {}).get("name"):
+                    if (c.hp, c.temp_hp) != self._form_hit_points:
+                        self._show_hit_points(c)
+                    # A condition can end on its own (its duration runs out):
+                    # the tick boxes follow, or the next tick would send the
+                    # ended condition back, this time without a duration.
+                    self._show_conditions(c)
 
         elif action == "combatant_added":
             self.refresh_table(self._selected_index)
@@ -360,10 +369,24 @@ class Tracker:
         self.window["-MAX_HP-"].update("" if c.max_hp is None else c.max_hp)
         self.window["-IS_PC-"].update(c.is_pc)
         self.window["-SIZE-"].update(c.size)
+        self._show_conditions(c)
+        self._show_char_sight(c.sight_radius, c.darkvision)
+        self.window["-CARRIED_LIGHT-"].update(value=c.carried_light)
+        self._show_hit_points(c)
+
+    def _show_conditions(self, c):
+        """Tick the condition boxes as *c* has them, and with them the True
+        Sight range, which is only in use while that condition is ticked."""
         for cond in self.condition_list:
             self.window[f"-COND_{cond}-"].update(cond in c.conditions)
-        self._show_char_sight(c.sight_radius)
-        self._show_hit_points(c)
+        self._show_true_sight_range(c.true_sight_radius, TRUE_SIGHT in c.conditions)
+
+    def _show_true_sight_range(self, radius=None, active=None):
+        """Show the True Sight range slider: its value (None = leave it) and
+        whether it is in use (None = leave it; greyed out when not)."""
+        self.window["-TRUE_SIGHT_RANGE-"].update(
+            value=radius, disabled=None if active is None else not active
+        )
 
     def _show_hit_points(self, c):
         """Show *c*'s HP and temporary HP in the form, and remember them as
@@ -393,23 +416,34 @@ class Tracker:
         self.window["-SIZE-"].update("1")
         for cond in self.condition_list:
             self.window[f"-COND_{cond}-"].update(False)
-        self._show_char_sight(None)
+        self._show_char_sight(None, False)
+        self._show_true_sight_range(DEFAULT_TRUE_SIGHT_RADIUS, False)
+        self.window["-CARRIED_LIGHT-"].update(value=0)
         self._pending_timers = {}
         self.window.refresh()
 
-    def _show_char_sight(self, radius):
-        """Show a per-character sight radius in the form; None = follows the default.
+    def _show_char_sight(self, radius, darkvision=None):
+        """Show a character's Darkvision in the form: the tick box and its
+        range; a *radius* of None = the range follows the default.
 
-        In default mode the slider is greyed out and mirrors the default radius.
+        *darkvision* None leaves the tick box as it is.  Without Darkvision
+        the range controls are greyed out (the range is kept all the same);
+        in default mode the slider is greyed out and mirrors the default.
         """
+        if darkvision is None:
+            darkvision = bool(self.window["-DARKVISION-"].get())
+        else:
+            self.window["-DARKVISION-"].update(darkvision)
         self.window["-CHAR_SIGHT-"].update(
             value=self.server.visibility_radius if radius is None else radius,
-            disabled=radius is None,
+            disabled=radius is None or not darkvision,
         )
-        self.window["-CHAR_SIGHT_DEFAULT-"].update(radius is None)
+        self.window["-CHAR_SIGHT_DEFAULT-"].update(
+            radius is None, disabled=not darkvision
+        )
 
     def _form_sight_radius(self, values):
-        """Read the per-character sight radius from the form; None = default."""
+        """Read the per-character Darkvision range from the form; None = default."""
         if values.get("-CHAR_SIGHT_DEFAULT-", True):
             return None
         return int(values["-CHAR_SIGHT-"])
@@ -593,7 +627,15 @@ class Tracker:
             [sg.Text("Conditions:", font=table_font)],
             *condition_rows,
             [
-                sg.Text("Sight radius:", font=table_font),
+                sg.Checkbox(
+                    "Darkvision",
+                    key="-DARKVISION-",
+                    default=False,
+                    font=table_font,
+                    enable_events=True,
+                    tooltip="Sees in the dark, as far as the range beside it.\n"
+                    "It counts on a dark map only; magical Darkness stops it.",
+                ),
                 sg.Slider(
                     range=(SIGHT_RADIUS_MIN, SIGHT_RADIUS_MAX),
                     default_value=self.server.visibility_radius,
@@ -611,7 +653,48 @@ class Tracker:
                     default=True,
                     font=table_font,
                     enable_events=True,
+                    disabled=True,
                 ),
+            ],
+            [
+                sg.Text(
+                    "True Sight range:",
+                    font=table_font,
+                    tooltip="In use while the True Sight condition is ticked.\n"
+                    "Within it: sees in the dark, through magical Darkness, "
+                    "and Invisible creatures.",
+                ),
+                sg.Slider(
+                    range=(SIGHT_RADIUS_MIN, SIGHT_RADIUS_MAX),
+                    default_value=DEFAULT_TRUE_SIGHT_RADIUS,
+                    orientation="h",
+                    size=(20, 15),
+                    key="-TRUE_SIGHT_RANGE-",
+                    enable_events=True,
+                    disabled=True,
+                    font=table_font,
+                ),
+                sg.Text("tiles", font=table_font),
+            ],
+            [
+                sg.Text(
+                    "Carried light:",
+                    font=table_font,
+                    tooltip="A light that moves with the token. 0 = none.\n"
+                    "A torch lights 8 tiles (40 ft), a lantern 12 (60 ft).",
+                ),
+                sg.Slider(
+                    range=(0, CARRIED_LIGHT_MAX),
+                    default_value=0,
+                    orientation="h",
+                    size=(20, 15),
+                    key="-CARRIED_LIGHT-",
+                    enable_events=True,
+                    font=table_font,
+                    tooltip="A light that moves with the token. 0 = none.\n"
+                    "A torch lights 8 tiles (40 ft), a lantern 12 (60 ft).",
+                ),
+                sg.Text("tiles (0 = none)", font=table_font),
             ],
             [
                 sg.Button("Add New"),
@@ -638,18 +721,18 @@ class Tracker:
                     enable_events=True,
                     font=table_font,
                     tooltip="Unticked (the default): a dark map, characters see "
-                    "only what a light falls on.\nTicked: daylight, they see "
-                    "everything within their sight radius.",
+                    "what a light falls on,\nand with Darkvision what is within "
+                    "its range.\nTicked: daylight, they see everything in line.",
                 ),
                 sg.Text("  Chat:", font=table_font),
                 sg.Button("Close Chat", key="Toggle Chat"),
                 sg.Text("", key="-CHAT_NOTIFY-", font=table_font, text_color="orange"),
             ],
             [
-                sg.Text("Default sight radius:", font=table_font),
+                sg.Text("Default Darkvision range:", font=table_font),
                 sg.Slider(
                     range=(SIGHT_RADIUS_MIN, SIGHT_RADIUS_MAX),
-                    default_value=10,
+                    default_value=DEFAULT_SIGHT_RADIUS,
                     orientation="h",
                     size=(20, 15),
                     key="-SIGHT_RADIUS-",
@@ -862,6 +945,56 @@ class Tracker:
                     },
                 }
             )
+            if cond == TRUE_SIGHT:
+                self._show_true_sight_range(active=bool(values.get(event)))
+
+        elif event == f"-COND_{TRUE_SIGHT}-":
+            # Nobody selected (filling the form for "Add New"): only the slider
+            self._show_true_sight_range(active=bool(values.get(event)))
+
+        elif event == "-TRUE_SIGHT_RANGE-":
+            # Like the Darkvision range: at once for a selected combatant,
+            # otherwise it stays in the form for "Add New".
+            if self._selected_index is not None:
+                c = self.server.combatants[self._selected_index]
+                self._submit(
+                    {
+                        "action": "update_combatant",
+                        "name": c.name,
+                        "fields": {
+                            "true_sight_radius": int(values["-TRUE_SIGHT_RANGE-"])
+                        },
+                    }
+                )
+
+        elif event == "-CARRIED_LIGHT-":
+            # At once for a selected combatant; otherwise it stays in the
+            # form for "Add New".
+            if self._selected_index is not None:
+                c = self.server.combatants[self._selected_index]
+                self._submit(
+                    {
+                        "action": "update_combatant",
+                        "name": c.name,
+                        "fields": {"carried_light": int(values["-CARRIED_LIGHT-"])},
+                    }
+                )
+
+        elif event == "-DARKVISION-":
+            darkvision = bool(values["-DARKVISION-"])
+            # Greys the range controls out or brings them back
+            self._show_char_sight(self._form_sight_radius(values), darkvision)
+            # Like the range: at once for a selected combatant, otherwise it
+            # stays in the form for "Add New".
+            if self._selected_index is not None:
+                c = self.server.combatants[self._selected_index]
+                self._submit(
+                    {
+                        "action": "update_combatant",
+                        "name": c.name,
+                        "fields": {"darkvision": darkvision},
+                    }
+                )
 
         elif event in ("-CHAR_SIGHT-", "-CHAR_SIGHT_DEFAULT-"):
             radius = self._form_sight_radius(values)
@@ -929,6 +1062,13 @@ class Tracker:
                                 "is_pc": values.get("-IS_PC-", False),
                                 "size": size,
                                 "sight_radius": self._form_sight_radius(values),
+                                "darkvision": bool(values.get("-DARKVISION-", False)),
+                                "true_sight_radius": int(
+                                    values.get(
+                                        "-TRUE_SIGHT_RANGE-", DEFAULT_TRUE_SIGHT_RADIUS
+                                    )
+                                ),
+                                "carried_light": int(values.get("-CARRIED_LIGHT-", 0)),
                             },
                         }
                     )
