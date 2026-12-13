@@ -71,6 +71,7 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 ### Multiplayer
 - DM hosts a WebSocket server; players connect as clients over a local network or the internet
 - Players receive a live-updated map view restricted to their character's LOS
+- The restriction is the server's, not the player's program's: each player is sent only what their character knows — the tiles it has seen, the creatures in sight, the doors as last seen — so a tampered program has nothing more to show (see [Security](#security))
 - A connection dialog lets players enter their name and the DM's address without touching the command line
 - Chat system: private between the DM and each player. The DM has one tab per player character, with per-tab unread notifications; players cannot write to each other. The conversations are kept by the DM's session and saved with it: a player who reconnects, even from another computer, gets their own conversation back
 - Optional session password that players must enter to join
@@ -86,7 +87,7 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 - Called automatically when a new player connects; can also be run standalone
 
 ### Session Persistence
-- Full save/load of combatants, map state (open doors, revealed traps, each character's explored tiles), light sources, AoEs, placed objects and the chat with each player
+- Full save/load of combatants, map state (open doors, revealed traps, each character's explored tiles and what it has seen of the doors), light sources, AoEs, placed objects and the chat with each player
 - Autosave every two minutes, to four rotating files (`Savegames/autosave_1.json` … `autosave_4.json`)
 
 ### Map Creator
@@ -318,6 +319,8 @@ Tell your players to connect to:
 
 They enter this in the **DM address** field of the Player connection dialog. For LAN sessions the local IP is enough; for internet sessions use the public IP (or IPv6 wrapped in square brackets).
 
+Players must run the **same version** of DungeonPy as you do. A player's program is sent the map piece by piece as their character explores it, in a form older versions do not understand: an older player program would show no map.
+
 ### 6. Load a map and start the session
 
 1. In the tracker, click **Load Map** and select a `.txt` map file from `Maps/`. Loading a map starts a new scene: player characters are kept, other combatants are removed, and every token must be placed again
@@ -410,7 +413,8 @@ When you launch DungeonPy and select **Player**, a dialog asks for your characte
 
 | Action | How |
 |--------|-----|
-| Move your token | Drag it (only when the DM has enabled movement) |
+| Move your token | Drag it (only when the DM has enabled movement), onto a tile your character has seen; a door must have been seen open |
+| Select a token | Click a token you see (only when the DM has enabled selection). The DM and the players who also see it are shown your selection |
 | Highlight a tile | **HL** → click a tile (only when the DM has enabled selection). **CLR** removes your highlights |
 | Place an AoE | **AOE** (only when the DM has enabled AoE placement). The colors include black, e.g. to mark where you want to cast Darkness; the Darkness zone itself is placed by the DM |
 | Remove your AoE | Click the **×** handle on your own AoE |
@@ -422,7 +426,7 @@ When you launch DungeonPy and select **Player**, a dialog asks for your characte
 
 Your map opens once the DM has placed your token and the map is shown; until then only the chat window is open.
 
-You see only the tiles your character can currently see. Tiles you have seen before remain as an almost black memory, and tiles you have never seen are black. Doors are drawn as your character last saw them: a door opened or shut out of sight changes on your map only when you see it again (an open door you look through to a lit room counts as seen). This memory is kept by the DM's session, so it is still there after you reconnect. On a dark map you see only what a light falls on; the rest of the room stays dark even right next to you — unless your character has **Darkvision**, which shows everything in line within its range, lit or not. Creatures with the **Invisible** condition are hidden unless your character has **See Invisible**, or **True Sight** and they are within its range; creatures with the **Hidden** condition are never visible on your map. A zone of magical **Darkness** shows as solid blackness: you cannot see into it or past it. Standing inside one, your whole map goes black — only the grid, tile highlights and your own token remain — until you step out. The **True Sight** condition sees through it, and in the dark, as far as its range goes: Darkness beyond that range is as solid as for anyone else.
+You see only the tiles your character can currently see. Tiles you have seen before remain as an almost black memory, and tiles you have never seen are black. Doors are drawn as your character last saw them: a door opened or shut out of sight changes on your map only when you see it again (an open door you look through to a lit room counts as seen). This memory is kept by the DM's session, so it is still there after you reconnect. On a dark map you see only what a light falls on; the rest of the room stays dark even right next to you — unless your character has **Darkvision**, which shows everything in line within its range, lit or not. Creatures with the **Invisible** condition are hidden unless your character has **See Invisible**, or **True Sight** and they are within its range; creatures with the **Hidden** condition are never visible on your map. A creature that leaves your character's sight disappears from your map, and so do the other players' characters: you are not shown where they went, nor whose turn it is unless you see them. A zone of magical **Darkness** shows as solid blackness: you cannot see into it or past it. Standing inside one, your whole map goes black — only the grid, tile highlights and your own token remain — until you step out. The **True Sight** condition sees through it, and in the dark, as far as its range goes: Darkness beyond that range is as solid as for anyone else.
 
 ---
 
@@ -461,8 +465,8 @@ Even after connecting, players have limited capabilities by default:
 
 | Action | Default | DM can change |
 |--------|---------|---------------|
-| Move own token | Locked | ✓ per-player toggle |
-| Select / highlight tiles | Locked | ✓ per-player toggle |
+| Move own token, where the character has seen | Locked | ✓ per-player toggle |
+| Select tokens in sight / highlight tiles | Locked | ✓ per-player toggle |
 | Place / remove own AoEs | Locked | ✓ per-player toggle |
 | Advance turn, edit combatants, load maps | Never | — (DM only) |
 
