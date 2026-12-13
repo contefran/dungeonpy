@@ -199,7 +199,7 @@ python3 run_dnd_py.py --mode player --name "Aeriael" --host 192.168.1.10
 | `--password` | The session password, if the DM set one |
 | `--insecure` | Skip TLS certificate verification (for self-signed certs) |
 
-> Your color is the frame color you pick in the Token Composer on first connection, and it is restored each time you reconnect. There is also a `--color` flag, left over from before the Token Composer: it is accepted but changes nothing you can see, because the composer color replaces it before your map opens.
+> Your color is the frame color you pick in the Token Composer on first connection, and it is restored each time you reconnect. There is no `--color` flag.
 
 Started with `--mode dm`, DungeonPy asks for the password in the terminal and loads the example session.
 
@@ -536,7 +536,7 @@ Doors and traps are saved as `"row,column": "open"` or `"closed"`, one table per
 ```
 python3 run_dnd_py.py [--mode MODE] [--dir PATH] [--verbose] [--super_verbose]
                       [--host HOST] [--port PORT]
-                      [--name NAME] [--color COLOR]
+                      [--name NAME]
                       [--password PASSWORD]
                       [--insecure] [--cert FILE] [--key FILE]
 ```
@@ -552,7 +552,6 @@ With no flags at all, the graphical launcher opens.
 | `--host` | — | Player: the DM's IP address or hostname. Asked for in a dialog if omitted |
 | `--port` | `8765` | WebSocket port |
 | `--name` | — | Player: your character name. Asked for in a dialog if omitted |
-| `--color` | — | Player: no visible effect. The color chosen in the Token Composer is always used |
 | `--password` | — | DM: the session password (asked for in the terminal if omitted; blank = none). Player: the password the DM set, if any |
 | `--insecure` | off | Player: skip TLS certificate verification (needed with the default self-signed certificate) |
 | `--cert` / `--key` | `dm_cert.pem` / `dm_key.pem` | DM: TLS certificate and private key; generated on first launch if missing |

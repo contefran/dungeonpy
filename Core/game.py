@@ -45,7 +45,6 @@ class Game:
         host: Bind address for DM mode, or DM's IP/hostname for player mode.
         port: WebSocket port (default 8765).
         player_name: Character name — required for player mode.
-        player_color: Token highlight colour for player mode.
         password: Session password.  DM mode: the one players must give
             (``None`` = none).  Player mode: the one to give to the DM's server.
         insecure: Skip TLS certificate verification in player mode.
@@ -62,7 +61,6 @@ class Game:
         host=None,
         port=8765,
         player_name=None,
-        player_color="red",
         password=None,
         insecure=False,
         cert=None,
@@ -91,9 +89,7 @@ class Game:
         )  # used in player mode to keep main thread alive
 
         if mode == "player":
-            self._init_player(
-                host, port, player_name, player_color, insecure, password
-            )
+            self._init_player(host, port, player_name, insecure, password)
         else:
             self._init_dm(host, port, password, cert, key)
 
@@ -156,9 +152,7 @@ class Game:
                 mm._ping_sound and mm._ping_sound.play()
             )
 
-    def _init_player(
-        self, host, port, player_name, player_color, insecure, password=None
-    ):
+    def _init_player(self, host, port, player_name, insecure, password=None):
         """--mode player — remote map-only client; no local files needed."""
         from Core.player_client import PlayerClient
         from Core.player_chat_window import PlayerChatWindow
@@ -186,7 +180,10 @@ class Game:
             host=host,
             port=port,
             name=player_name,
-            color=player_color,
+            # No colour of the player's choosing here: it comes from the
+            # identity claim (token composer), or from the save for a
+            # returning player, right after the handshake.
+            color="",
             ssl_context=ssl_ctx,
             password=password,
         )

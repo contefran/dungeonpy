@@ -47,20 +47,6 @@ else:
 # is a DM running on this same machine.
 _DEFAULT_HOST = "127.0.0.1"
 
-_PLAYER_COLORS = [
-    "red",
-    "orange",
-    "amber",
-    "lime",
-    "green",
-    "teal",
-    "sky",
-    "blue",
-    "purple",
-    "pink",
-]
-
-
 def _run_picker_mode(argv):
     """Hidden subcommand used by the frozen binary to host tkinter picker dialogs.
     The map_manager spawns `<exe> --_picker object <dir>` or `<exe> --_picker light`
@@ -486,7 +472,6 @@ def _run_launcher() -> argparse.Namespace | None:
         args.host = None
         args.password = values["-DM_PASS-"].strip() or None
         args.name = None
-        args.color = "#C8A400"  # DM gold — visible on dark tracker background
         args.insecure = False
         load_path = (values.get("-LOAD_PATH-") or "").strip()
         if values.get("-LOAD_GAME-") and load_path:
@@ -497,7 +482,6 @@ def _run_launcher() -> argparse.Namespace | None:
         args.mode = "player"
         args.name = values["-NAME-"].strip()
         args.host = values["-HOST-"].strip()
-        args.color = None  # determined after connect (new) or from save (returning)
         args.insecure = values["-INSECURE-"]
         args.password = values["-PLAYER_PASS-"].strip() or None
         args.load_path = None
@@ -550,13 +534,6 @@ def main():
             type=str,
             default=None,
             help="Your character name (--mode player).",
-        )
-        parser.add_argument(
-            "--color",
-            type=str,
-            default=None,
-            choices=_PLAYER_COLORS,
-            help=f"Token highlight color. Choices: {', '.join(_PLAYER_COLORS)}.",
         )
         parser.add_argument(
             "--password",
@@ -652,7 +629,6 @@ def main():
                 sys.exit(0)
             args.name = values["-NAME-"].strip()
             args.host = values["-HOST-"].strip()
-            args.color = None  # determined after connect
             args.insecure = values["-INSECURE-"]
             args.password = values["-PASS-"].strip() or None
             if not args.name or not args.host:
@@ -667,7 +643,6 @@ def main():
         host=args.host,
         port=args.port,
         player_name=args.name,
-        player_color=args.color or "",
         password=args.password,
         insecure=args.insecure,
         cert=args.cert,
