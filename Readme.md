@@ -52,7 +52,7 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 - Token placement, drag-and-drop movement, and zoom (20–120 px per tile)
 - Right-click pan, minimap, and per-tile fog of war
 - Map objects: place furniture and decorations with configurable width × height in tiles
-- Lighting system: place light sources with configurable radius, color, and intensity; light is blocked by walls and travels in straight lines (LOS-aware). A lit area is seen from any distance, but only along a clear line: light never shows what is behind a wall
+- Lighting system: place light sources with configurable radius, color, and intensity; light is blocked by walls and travels in straight lines (LOS-aware). Each light has a small handle on the DM's map to move it, put it out or light it again, or remove it. A lit area is seen from any distance, but only along a clear line: light never shows what is behind a wall
 - **Carried light**: the DM can give any character a light of a chosen radius (a torch, a lantern) that moves with its token and lights the way for everyone who can see it
 - **Area of Effect overlays**: place sphere, cone, or line AoEs with configurable size and color; AoE spread is blocked by walls and closed doors (LOS-aware); players can place their own AoEs when permitted by the DM
 - **Ruler**: measure a distance in feet between two tiles (5 ft per tile, diagonals counted 5-10-5); dragging a token shows how far it moves
@@ -345,9 +345,9 @@ After **loading a saved session** the map starts hidden: click **Show Map** to o
 | Change the initiative order | Select row → **Move Up** / **Move Down** |
 | Give a character Darkvision | Select row → tick **Darkvision** (applies immediately). On a dark map the character then sees everything in line within its range, lit or not |
 | Set the Darkvision range for everyone | **Default Darkvision range** slider (below the map buttons): 12 tiles, i.e. 60 ft, unless you move it |
+| Give a character its own Darkvision range | Select row → with **Darkvision** ticked, untick **Default** next to the slider → move the slider (applies immediately; tick **Default** to go back) |
 | Give a character a torch or lantern | Select row → move the **Carried light** slider (applies immediately; 0 = none). A torch is 8 tiles (40 ft), a lantern 12 (60 ft). The light moves with the token and everyone with a clear line sees what it lights |
 | Give a character True Sight | Select row → tick the **True Sight** condition (with a duration, or blank for permanent). The **True Sight range** slider below the conditions then comes to life: 24 tiles unless you move it (applies immediately). Within that range the character sees in the dark, through magical Darkness, and Invisible creatures |
-| Give a character its own Darkvision range | Select row → with **Darkvision** ticked, untick **Default** next to the slider → move the slider (applies immediately; tick **Default** to go back) |
 | Advance the turn | **Next Char** — moves the active marker down the initiative order |
 | Go back | **Prev Char** |
 | Undo a mistake | **Undo** (or Ctrl+Z in the map window) — takes back the last change, yours or a player's: damage, edits, turns, token moves, doors, objects, lights, AoEs. Players' fog goes back with it. Up to 50 steps |
