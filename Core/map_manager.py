@@ -59,6 +59,13 @@ def _light_handle_rect(pos, ts: int, ox: int, oy: int) -> "pygame.Rect":
     return pygame.Rect(cx - 8, cy - 8, 16, 16)
 
 
+def _light_switch_rect(pos, ts: int, ox: int, oy: int) -> "pygame.Rect":
+    """Return the screen rect of the on/off button of the light on tile
+    *pos*: beside its handle, as the eye sits beside an AoE's ×."""
+    handle = _light_handle_rect(pos, ts, ox, oy)
+    return pygame.Rect(handle.right + 2, handle.top, 16, 16)
+
+
 def _aoe_hide_rect(aoe: dict, ts: int, ox: int, oy: int) -> "pygame.Rect":
     """Return the screen rect of the eye (hide/show) toggle button for *aoe* — DM only."""
     rm = _aoe_remove_rect(aoe, ts, ox, oy)
@@ -1055,6 +1062,20 @@ class MapManager:
                 return light
         return None
 
+    def _light_at_switch(self, mx, my):
+        """The placed light whose on/off button is under pixel (mx, my), or
+        None.  Same conditions as the handle."""
+        if self._player_name is not None or not self.map_data:
+            return None
+        if self.active_tool != "select":
+            return None
+        ts, ox, oy = self.tile_size, self.offset_x, self.offset_y
+        for light in reversed(self.server.light_sources):
+            pos = light.get("pos")
+            if pos and _light_switch_rect(pos, ts, ox, oy).collidepoint(mx, my):
+                return light
+        return None
+
     def _drag_light(self, mx, my):
         """Mouse moved while a light handle is held: past the threshold it
         becomes a move (before that, a release is a click: remove)."""
@@ -1111,13 +1132,33 @@ class MapManager:
             color = light.get("color", "warm")
             rgb = self._LIGHT_COLORS.get(color, (255, 180, 60))
             dark = color == "black"
+            is_off = bool(light.get("off"))
             fill = (45, 45, 55) if dark else rgb
-            mark = (255, 255, 255) if dark else (40, 30, 20)
+            if is_off and not dark:
+                fill = tuple(v * 2 // 5 for v in rgb)  # a put-out light: dimmed
+            mark = (255, 255, 255) if dark or is_off else (40, 30, 20)
             pygame.draw.circle(screen, fill, center, 8)
             pygame.draw.circle(screen, mark, center, 8, 1)
             if self._toolbar_font:
                 lbl = self._toolbar_font.render("\u00d7", True, mark)
                 screen.blit(lbl, lbl.get_rect(center=center))
+            if dragged:
+                continue
+            # On/off button beside it: green with a small sun when lit, grey
+            # and struck through when put out (as the eye of a hidden AoE).
+            sx, sy = _light_switch_rect(pos, ts, ox, oy).center
+            white = (255, 255, 255)
+            disc = (90, 90, 110) if is_off else (60, 160, 60)
+            pygame.draw.circle(screen, disc, (sx, sy), 8)
+            pygame.draw.circle(screen, white, (sx, sy), 2)
+            rays = ((0, -5), (4, -3), (5, 0), (4, 3), (0, 5), (-4, 3), (-5, 0), (-4, -3))
+            for dx, dy in rays:
+                inner = (sx + dx * 3 // 5, sy + dy * 3 // 5)
+                pygame.draw.line(screen, white, inner, (sx + dx, sy + dy), 1)
+            if is_off:
+                pygame.draw.line(
+                    screen, (255, 80, 80), (sx - 4, sy - 3), (sx + 4, sy + 3), 2
+                )
 
     def draw_aoe_widgets(self, screen):
         """Draw per-AoE control widgets (×, eye, ↺) on top of tokens."""
@@ -1327,8 +1368,8 @@ class MapManager:
         elif action == "light_source_removed":
             pass  # server.light_sources already updated; rendering picks up on next frame
 
-        elif action == "light_source_moved":
-            pass  # the same: the light's pos is already the new one
+        elif action in ("light_source_moved", "light_source_switched"):
+            pass  # the same: the light dict already holds the change
 
         elif action == "aoe_added":
             pass  # server.aoe_areas already updated; draw_aoes picks up on next frame
@@ -1461,7 +1502,6 @@ class MapManager:
                     "add_object",
                     "remove_object",
                     "add_light",
-                    "remove_light",
                     "add_aoe",
                     "recenter_all",
                 ],
@@ -1547,10 +1587,6 @@ class MapManager:
                 self._picking_light = False
             elif not self._picking_light:
                 self._start_light_picker()
-        elif rects.get("remove_light") and rects["remove_light"].collidepoint(mx, my):
-            self.active_tool = (
-                "select" if self.active_tool == "remove_light" else "remove_light"
-            )
         elif rects.get("add_aoe") and rects["add_aoe"].collidepoint(mx, my):
             if not self._can_place_aoe():
                 return
@@ -1742,18 +1778,6 @@ class MapManager:
                 y2 = int(cy + 11 * math.sin(angle))
                 pygame.draw.line(screen, ic, (x1, y1), (x2, y2), 1)
 
-        # --- Remove Light button (DM only) ---
-        if rects.get("remove_light"):
-            is_rem_light = self.active_tool == "remove_light"
-            bg = (60, 50, 20) if is_rem_light else _BG_INACTIVE
-            pygame.draw.rect(screen, bg, rects["remove_light"], border_radius=4)
-            pygame.draw.rect(screen, _BORDER, rects["remove_light"], 1, border_radius=4)
-            cx, cy = rects["remove_light"].centerx, rects["remove_light"].centery - 6
-            ic = (200, 160, 60) if is_rem_light else _ICON
-            # Crossed-out circle (extinguished light)
-            pygame.draw.circle(screen, ic, (cx, cy), 7, 2)
-            pygame.draw.line(screen, ic, (cx - 5, cy - 5), (cx + 5, cy + 5), 2)
-
         # --- Add AoE button (DM always; player always visible, greyed when no permission) ---
         if rects.get("add_aoe"):
             is_aoe = self.active_tool in ("aoe_place", "aoe_anchor", "aoe_rotate")
@@ -1898,14 +1922,6 @@ class MapManager:
                 label = "..." if is_pick_light else "LIT+"
                 surf = self._toolbar_font.render(label, True, ic)
                 r = rects["add_light"]
-                screen.blit(
-                    surf, (r.x + (r.width - surf.get_width()) // 2, r.bottom - 13)
-                )
-            if rects.get("remove_light"):
-                is_rem_light = self.active_tool == "remove_light"
-                ic = (200, 160, 60) if is_rem_light else _ICON
-                surf = self._toolbar_font.render("LIT-", True, ic)
-                r = rects["remove_light"]
                 screen.blit(
                     surf, (r.x + (r.width - surf.get_width()) // 2, r.bottom - 13)
                 )
@@ -2955,6 +2971,16 @@ class MapManager:
         # Light handle (DM) — a drag moves the light, a click removes it;
         # which of the two is decided on release.
         if button == 1:
+            light = self._light_at_switch(mx, my)
+            if light is not None:  # on/off: at once, like the AoE's eye
+                self._submit(
+                    {
+                        "action": "set_light_source_on",
+                        "pos": light["pos"],
+                        "on": bool(light.get("off")),
+                    }
+                )
+                return
             light = self._light_at_handle(mx, my)
             if light is not None:
                 self._dragging_light = light
@@ -3047,15 +3073,6 @@ class MapManager:
                 )
                 self._pending_light = None
                 self.active_tool = "select"
-            return
-
-        # Remove-light tool — click the source tile to remove it
-        if button == 1 and self.active_tool == "remove_light":
-            for ls in self.server.light_sources:
-                lp = ls.get("pos")
-                if lp and lp[0] == col and lp[1] == row:
-                    self._submit({"action": "remove_light_source", "pos": lp})
-                    break
             return
 
         # Highlight tool — toggle tile and skip all selection/placement logic

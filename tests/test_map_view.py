@@ -101,7 +101,7 @@ def test_toolbar_pairs_related_buttons_on_one_row():
         ("select", "highlight"),
         ("ruler", "clear"),
         ("add_object", "remove_object"),
-        ("add_light", "remove_light"),
+        ("add_light", "add_aoe"),
     ):
         assert rects[left].y == rects[right].y
         assert rects[left].x < rects[right].x
@@ -109,7 +109,8 @@ def test_toolbar_pairs_related_buttons_on_one_row():
 
 def test_toolbar_offers_each_mode_its_own_buttons():
     dm, _ = toolbar()
-    assert {"add_object", "remove_light", "recenter_all", "dice"} <= set(dm)
+    assert {"add_object", "add_light", "recenter_all", "dice"} <= set(dm)
+    assert "remove_light" not in dm  # lights are removed with their handle
     assert not {"chat", "recenter"} & set(dm)
 
     player, _ = toolbar(player=True, chat=True)

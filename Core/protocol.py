@@ -50,6 +50,7 @@ INTENTS: dict[str, list[str]] = {
     "add_light_source": ["pos", "radius", "color"],  # DM only
     "remove_light_source": ["pos"],  # DM only
     "move_light_source": ["pos", "to"],  # DM only — the light at pos goes to tile "to"
+    "set_light_source_on": ["pos", "on"],  # DM only — light the lights at pos, or put them out
     "aoe_add": ["anchor", "shape", "size", "angle", "aperture", "color"],  # DM only
     # Move / rotate / show or hide: fields may hold anchor, angle, hidden.
     "aoe_update": ["id", "fields"],

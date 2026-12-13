@@ -331,6 +331,15 @@ class PlayerClient:
                     ls["pos"] = to
                     break
 
+        elif action == "light_source_switched":
+            pos, on = event.get("pos"), event.get("on")
+            for ls in self.server.light_sources:
+                if ls["pos"] == pos:
+                    if on:
+                        ls.pop("off", None)
+                    else:
+                        ls["off"] = True
+
         elif action == "light_source_removed":
             pos = event.get("pos")
             self.server.light_sources = [

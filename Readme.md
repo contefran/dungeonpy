@@ -381,7 +381,8 @@ Conditions with a duration (e.g. Invisible for 2 rounds) expire automatically at
 | Pan | Right-click drag |
 | Add a light source | **LIT+** → set radius, color, intensity → click a tile |
 | Move a light source | With **SEL** active, drag the small **×** disc in the middle of the light's tile to another tile. A light can be carried around the room like a torch this way |
-| Remove a light source | With **SEL** active, click that **×** disc (or **LIT-** → click the light's tile) |
+| Put out or light a light source | With **SEL** active, click the small green button beside the **×** disc. Put out, the light stays where it is (its button turns grey and struck through) but lights nothing; click again to light it |
+| Remove a light source | With **SEL** active, click the **×** disc |
 | Place an object | **OBJ+** → pick an image and its size → click a tile |
 | Remove an object | **OBJ-** → click the object |
 | Add an AoE | **AOE** → pick shape, size, color → click to place (sphere: one click; cone/line: click anchor then click direction) |
@@ -517,7 +518,8 @@ Session files are JSON and live in `Savegames/`:
     { "pos": [7, 2], "icon": "Chest.png", "width": 1, "height": 1 }
   ],
   "light_sources": [
-    { "pos": [4, 4], "radius": 5, "color": "warm", "alpha": 80 }
+    { "pos": [4, 4], "radius": 5, "color": "warm", "alpha": 80 },
+    { "pos": [9, 2], "radius": 3, "color": "warm", "alpha": 60, "off": true }
   ],
   "aoe_areas": [
     { "id": 1, "shape": "sphere", "anchor": [6, 4], "size": 3,
@@ -533,7 +535,7 @@ Session files are JSON and live in `Savegames/`:
 
 Doors and traps are saved as `"row,column": "open"` or `"closed"`, one table per kind (wooden, iron, secret doors; for a trap, open means revealed), so a session resumes with its doors as they were left. A save made before this was stored loads with every door shut. `explored_tiles` is each character's fog-of-war memory. The map always starts hidden after a load, so the DM can set up before showing it.
 
-`carried_light` is the radius in tiles of the light the character carries (0 or absent means none); it is not listed in `light_sources`, which holds only the lights placed on the map. `true_sight_radius` is the range of the True Sight condition for that character (absent means 24); it counts only while the character has the condition. `darkvision` says whether a character sees in the dark (absent, as in older saves, means no). `visibility_radius` is the default Darkvision range in tiles. A combatant's `sight_radius` overrides it for that character; `null` (or absent) means "use the default". The two key names are older than Darkvision: they used to hold a general sight radius, and are kept so that existing saves still load.
+A light source with `"off": true` is put out: it keeps its place but lights nothing. `carried_light` is the radius in tiles of the light the character carries (0 or absent means none); it is not listed in `light_sources`, which holds only the lights placed on the map. `true_sight_radius` is the range of the True Sight condition for that character (absent means 24); it counts only while the character has the condition. `darkvision` says whether a character sees in the dark (absent, as in older saves, means no). `visibility_radius` is the default Darkvision range in tiles. A combatant's `sight_radius` overrides it for that character; `null` (or absent) means "use the default". The two key names are older than Darkvision: they used to hold a general sight radius, and are kept so that existing saves still load.
 
 ---
 

@@ -59,6 +59,7 @@ UNDOABLE_ACTIONS = frozenset(
         "add_light_source",
         "remove_light_source",
         "move_light_source",
+        "set_light_source_on",
         "aoe_add",
         "aoe_update",
         "aoe_remove",
@@ -74,6 +75,7 @@ _SIGHT_ACTIONS = frozenset(
         "add_light_source",
         "remove_light_source",
         "move_light_source",
+        "set_light_source_on",
         "add_combatant",
         "update_combatant",
         "set_visibility_radius",
@@ -115,6 +117,7 @@ def _describe_intent(intent: dict) -> str:
         "add_light_source": "add light",
         "remove_light_source": "remove light",
         "move_light_source": "move light",
+        "set_light_source_on": "light or put out a light",
         "aoe_add": "add AoE",
         "aoe_update": "change AoE",
         "aoe_remove": "remove AoE",
@@ -194,7 +197,9 @@ class GameServer:
         player_move_locks: ``{player_name: bool}`` — whether the player may move their token.
         tile_highlights: List of ``{"pos", "color", "owner"}`` highlight dicts.
         map_objects: List of ``{"pos", "icon", "width", "height"}`` decoration dicts.
-        light_sources: List of ``{"pos", "radius", "color", "alpha"}`` light dicts.
+        light_sources: List of ``{"pos", "radius", "color", "alpha"}`` light dicts,
+            the lights placed on the map.  One with ``"off": True`` is put out:
+            it stays where it is but lights nothing (see ``all_lights()``).
         map_grid: 2-D tile grid loaded from the active ``.txt`` map file.
         map_path: Absolute path to the loaded map file.
         map_visible: Whether the map window is currently shown to players.
@@ -554,9 +559,11 @@ class GameServer:
         return [light for light in lights if light]
 
     def all_lights(self) -> list[dict]:
-        """Every light in effect: the placed sources and the carried ones.
-        This, not ``light_sources``, is what sight and the glows are made of."""
-        return self.light_sources + self.carried_lights()
+        """Every light in effect: the placed sources that are not put out,
+        and the carried ones.  This, not ``light_sources``, is what sight and
+        the glows are made of."""
+        placed = [ls for ls in self.light_sources if not ls.get("off")]
+        return placed + self.carried_lights()
 
     def _carried_light_signature(self) -> tuple:
         """Where the carried lights are and how far they reach."""
@@ -1346,6 +1353,23 @@ class GameServer:
                 {"type": "event", "action": "light_source_moved", "pos": pos, "to": to}
             ]
 
+        if action == "set_light_source_on":
+            # Like remove_light_source, it acts on every light on that tile.
+            pos, on = intent.get("pos"), bool(intent.get("on"))
+            changed = False
+            for ls in self.light_sources:
+                if ls["pos"] == pos and bool(ls.get("off")) == on:
+                    if on:
+                        ls.pop("off", None)
+                    else:
+                        ls["off"] = True
+                    changed = True
+            if not changed:
+                return []
+            return [
+                {"type": "event", "action": "light_source_switched", "pos": pos, "on": on}
+            ]
+
         if action == "remove_light_source":
             pos = intent.get("pos")
             before = len(self.light_sources)
@@ -1458,8 +1482,14 @@ class GameServer:
 
         if action == "load":
             path = intent.get("path")
+            explored = []
             if path:
                 self.load_from_file(path)
-            return [self.get_snapshot()]
+                # The save's record of what each character has seen may be
+                # older than what it sees now (a save edited by hand, or made
+                # under other sight rules): bring it up to date at once, as
+                # the players' maps will on their first frame.
+                explored = self._refresh_explored()
+            return [self.get_snapshot()] + explored
 
         return []  # unknown intent — ignored
