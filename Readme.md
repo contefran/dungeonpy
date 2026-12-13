@@ -41,23 +41,26 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 ### Combat Tracker
 - Initiative-ordered combatant table with HP, turn tracking, and round counter
 - Standard D&D conditions displayed as icons (Blinded, Charmed, Frightened, Invisible, Hidden, etc.)
-- Add, remove, and edit combatants mid-session
+- Conditions can be given a duration in rounds and expire on their own
+- Add, remove, duplicate, and edit combatants mid-session; temporary hit points
 - Undo and redo for the DM, covering the tracker and the map
 - Load and save sessions as JSON files
-- Chat system: the DM has one tab the player, per-tab read notifications
+- Private chat with each player, opened from the tracker
 
 ### 2D Map
-- Tile-based grid renderer (floor, wall, void, door, secret door, trap, grass)
+- Tile-based grid renderer (floor, wall, void, wooden door, iron door, secret door, trap, grass)
 - Token placement, drag-and-drop movement, and zoom (20–120 px per tile)
 - Right-click pan, minimap, and per-tile fog of war
 - Map objects: place furniture and decorations with configurable width × height in tiles
 - Lighting system: place light sources with configurable radius, color, and intensity; light is blocked by walls and travels in straight lines (LOS-aware). A lit area can be seen from beyond a character's sight radius, but only along a clear line: light never shows what is behind a wall
 - **Area of Effect overlays**: place sphere, cone, or line AoEs with configurable size and color; AoE spread is blocked by walls and closed doors (LOS-aware); players can place their own AoEs when permitted by the DM
+- **Ruler**: measure a distance in feet between two tiles (5 ft per tile, diagonals counted 5-10-5); dragging a token shows how far it moves
+- **Dice mat**: the DM and the players throw d4 to d100 from the map window. The server rolls. A throw is seen by whoever threw it and by the DM, not by the other players
 
 ### Visibility System
 - **Fog of war**: players only see tiles within their token's line of sight
 - **Dark and lit maps**: a map is dark unless the DM marks it as lit (daylight). On a dark map characters see only what a light falls on — patches of light in a black room — and creatures standing in the dark stay hidden
-- **Sight radius**: the DM sets a default sight radius for everyone, and can give any character its own (e.g. darkvision, a blinded scout)
+- **Sight radius**: on a lit map, the DM sets a default sight radius for everyone, and can give any character its own (e.g. a short-sighted scout). On a dark map it plays no part: characters see by light alone
 - **Invisible** condition: the token is hidden from players unless they have the *See Invisible* or *True Sight* condition
 - **Darkness**: a zone of magical darkness the DM can place. Characters cannot see into it, through it, or out of it, and it swallows light. The **True Sight** condition sees through it
 - **Magical Light**: a zone of light the DM can place, which Darkness cannot stop. Where the two overlap they cancel each other
@@ -67,7 +70,8 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 - DM hosts a WebSocket server; players connect as clients over a local network or the internet
 - Players receive a live-updated map view restricted to their character's LOS
 - A connection dialog lets players enter their name and the DM's address without touching the command line
-- Chat system: the DM has one tab per player; per-tab unread notifications
+- Chat system: private between the DM and each player. The DM has one tab per player character, with per-tab unread notifications; players cannot write to each other
+- Optional session password that players must enter to join
 - **Player identity**: on first connection, the Token Composer opens so the player picks a portrait and a frame color; the resulting token icon is saved locally and the identity (color + portrait) is registered with the server. On reconnect the identity is restored automatically — no re-selection needed.
 
 ### Token Composer
@@ -162,9 +166,9 @@ python3 run_dnd_py.py
 
 Launch DungeonPy and a startup dialog appears. Select your role:
 
-- **Dungeon Master** — opens the tracker, map editor, and hosts a server that players can connect to.
-  - **Start a new game** — loads the built-in example session so you can start placing combatants immediately.
-  - **Load a previous game** — click **Browse** to pick a save file from `Savegames/` (or anywhere else).
+- **Dungeon Master** — opens the tracker and hosts a server that players can connect to. The map window opens when a map is loaded or shown.
+  - **Start a new game** — starts an empty session: add combatants and load a map from the tracker.
+  - **Load a previous game** — the field is pre-filled with the example session (`Savegames/combat_tracker_example.json`); click **Browse** to pick another save file from `Savegames/` (or anywhere else).
   - Enter an optional session password: players will have to enter it to join (leave blank to allow anyone to join).
 - **Player** — enter your character name, the DM's address and the session password if the DM set one, then connect.
 
@@ -195,7 +199,9 @@ python3 run_dnd_py.py --mode player --name "Aeriael" --host 192.168.1.10
 | `--password` | The session password, if the DM set one |
 | `--insecure` | Skip TLS certificate verification (for self-signed certs) |
 
-> Token color is chosen interactively through the Token Composer on first connection — there is no `--color` flag for players.
+> Token color is chosen interactively through the Token Composer on first connection. A `--color` flag exists, but it only sets the highlight color used until then.
+
+Started with `--mode dm`, DungeonPy asks for the password in the terminal and loads the example session.
 
 ---
 
@@ -255,7 +261,7 @@ Follow these steps the first time you host a multiplayer session.
 
 ### 1. Start the server
 
-Launch DungeonPy, select **Dungeon Master**, choose **Start a new game** or **Load a previous game**, enter an optional password, and click **Launch**. The tracker and map windows open and the server starts listening for players immediately.
+Launch DungeonPy, select **Dungeon Master**, choose **Start a new game** or **Load a previous game**, enter an optional password, and click **Launch**. The tracker opens and the server starts listening for players immediately. The map window opens later, when you load a map or click **Show Map**.
 
 ### 2. TLS certificate (first run only)
 
@@ -286,7 +292,7 @@ DungeonPy also supports IPv6 addresses:
 ```bash
 ip -6 addr show | grep "scope global"
 ```
-Select the the non-temporary option and wrap it in square brackets when sharing, e.g. `[2a02:xxxx:...]:8765`.
+Select the non-temporary option and wrap it in square brackets when sharing, e.g. `[2a02:xxxx:...]:8765`.
 
 ### 4. Forward the port (internet sessions only)
 
@@ -312,10 +318,12 @@ They enter this in the **DM address** field of the Player connection dialog. For
 
 ### 6. Load a map and start the session
 
-1. In the tracker, click **Load Map** and select a `.txt` map file from `Maps/`
+1. In the tracker, click **Load Map** and select a `.txt` map file from `Maps/`. Loading a map starts a new scene: player characters are kept, other combatants are removed, and every token must be placed again
 2. The map window opens — click empty tiles to place tokens for each combatant
-3. Once tokens are placed, click **Show Map** to reveal the map to all connected players
-4. Players will see only the tiles their token can see (fog of war)
+3. A player's map opens as soon as their own token is placed. **Hide Map** / **Show Map** in the tracker closes and reopens the map for everyone, you included
+4. Players will see only the tiles their token can see (fog of war). A new map is dark: place light sources, or tick **Lit** in the tracker for daylight
+
+After **loading a saved session** the map starts hidden: click **Show Map** to open it, for you and for the players.
 
 ---
 
@@ -331,19 +339,23 @@ They enter this in the **DM address** field of the Player connection dialog. For
 | Delete a combatant | Select the row → **Delete Selected** |
 | Wound / Heal | Select row → enter value → **Wound** or **Heal** |
 | Give temporary hit points | Select row → type the amount in **Temp** → **Apply Stats**. Shown in the table as `12 (+5)`. Damage takes them first; healing never restores them. Clear the field to remove them |
-| Apply a condition | Select row → tick the condition checkbox → optionally set a duration in rounds → **Apply Stats** |
-| Set the sight radius for everyone | **Default sight radius** slider (below the map buttons) |
+| Apply a condition | Select row → tick the condition checkbox. A dialog asks for a duration in rounds (leave it blank for a permanent condition). It applies immediately; untick to remove |
+| Change the initiative order | Select row → **Move Up** / **Move Down** |
+| Set the sight radius for everyone | **Default sight radius** slider (below the map buttons). Sight radii count on lit maps only |
 | Give a character its own sight radius | Select row → untick **Default** next to **Sight radius** → move the slider (applies immediately; tick **Default** to go back) |
 | Advance the turn | **Next Char** — moves the active marker down the initiative order |
 | Go back | **Prev Char** |
 | Undo a mistake | **Undo** (or Ctrl+Z in the map window) — takes back the last change, yours or a player's: damage, edits, turns, token moves, doors, objects, lights, AoEs. Players' fog goes back with it. Up to 50 steps |
 | Redo | **Redo** (or Ctrl+Y in the map window) — re-applies what was just undone |
-| Save the session | **Export** — writes a JSON file to `Data/` |
-| Load a session | **Load** — restores combatants, turn, and map state |
-| Open chat | **Open Chat** — one tab per connected player; unread messages are flagged |
-| Allow a player to move | Player panel → toggle the **Move** lock |
-| Allow a player to select tiles | Player panel → toggle the **Select** lock |
-| Allow a player to place AoEs | Player panel → toggle the **AoE** lock |
+| Save the session | **Export** — choose a JSON file, in `Savegames/` by default. The session is also autosaved every two minutes |
+| Load a session | **Load** — restores combatants, turn, and map state (doors, lights, objects, AoEs, what each character has explored). The map starts hidden: click **Show Map** |
+| Load a map | **Load Map** — starts a new scene on that map |
+| Show or hide the map | **Show Map** / **Hide Map** — for everyone, you included |
+| Light the map (daylight) | Tick **Lit** (next to Show Map) |
+| Open chat | **Open Chat** / **Close Chat** — one tab per player character; unread messages are flagged |
+| Allow a player to move | **Connected Players** table → select the player → **Toggle Movement** |
+| Allow a player to highlight tiles | **Connected Players** table → select the player → **Toggle Selection** |
+| Allow a player to place AoEs | **Connected Players** table → select the player → **Toggle AoE** |
 
 Conditions with a duration (e.g. Invisible for 2 rounds) expire automatically at the correct initiative tick — no manual tracking needed.
 
@@ -353,27 +365,31 @@ Conditions with a duration (e.g. Invisible for 2 rounds) expire automatically at
 
 | Action | How |
 |--------|-----|
-| Load a map | Toolbar → **Load Map** |
-| Place a token | Select tool active → click an empty floor tile (places the next unplaced combatant) |
+| Load a map | Tracker → **Load Map** |
+| Place a token | With **SEL** active, click an empty floor tile (places the next unplaced combatant, named at the bottom of the map) |
 | Move a token | Drag it to a new tile |
 | Select a token | Click it — syncs selection with the tracker |
-| Toggle a door | Click a door tile |
-| Measure a distance | Toolbar → **Ruler** → drag from one tile to another. Dragging a token also shows how far it has moved. Only you see your measurements |
+| Open or shut a door | Click a door tile. The same click opens a secret door and reveals a trap |
+| Highlight a tile | **HL** → click a tile (click again to remove it). **CLR** removes all your highlights |
+| Measure a distance | **RULER** → drag from one tile to another. Dragging a token also shows how far it has moved. Only you see your measurements |
 | Zoom | Scroll wheel |
 | Pan | Right-click drag |
-| Add a light source | Toolbar → **Add Light** → set radius, color, intensity → click a tile |
-| Remove a light source | Click the **×** button on the light source |
-| Place an object | Toolbar → **Add Object** → pick an image → click a tile |
-| Remove an object | Click the **×** button on the object |
-| Add an AoE | Toolbar → **Add AoE** → pick shape, size, color → click to place (sphere: one click; cone/line: click anchor then click direction) |
-| Cast Darkness | Toolbar → **Add AoE** → pick **Darkness (blocks sight)** at the end of the color list → place it, then click its **eye** button: it takes effect only once shown to the players. Give a character the **True Sight** condition in the tracker to let it see through |
-| Cast Magical Light | Toolbar → **Add AoE** → pick **Magical Light (cancels Darkness)** → place it, then click its **eye** button. It lights its area like a light source. Where it overlaps Darkness the two cancel: those tiles are neither dark nor lit by it, and the rest of the Darkness stays |
+| Add a light source | **LIT+** → set radius, color, intensity → click a tile |
+| Remove a light source | **LIT-** → click the light's tile |
+| Place an object | **OBJ+** → pick an image and its size → click a tile |
+| Remove an object | **OBJ-** → click the object |
+| Add an AoE | **AOE** → pick shape, size, color → click to place (sphere: one click; cone/line: click anchor then click direction) |
+| Cast Darkness | **AOE** → pick **Darkness (blocks sight)** at the end of the color list → place it, then click its **eye** button: it takes effect only once shown to the players. Give a character the **True Sight** condition in the tracker to let it see through |
+| Cast Magical Light | **AOE** → pick **Magical Light (cancels Darkness)** → place it, then click its **eye** button. It lights its area like a light source. Where it overlaps Darkness the two cancel: those tiles are neither dark nor lit by it, and the rest of the Darkness stays |
 | Move an AoE | Drag the **×** handle at the anchor |
+| Turn a cone or a line | Drag the **↺** handle at its tip |
 | Remove an AoE | Click the **×** handle at the anchor |
-| Toggle AoE visibility for players | Click the **eye** button beside the AoE handle |
-| Show/hide map to players | Toolbar → **Show Map** / **Hide Map** |
+| Toggle AoE visibility for players | Click the **eye** button beside the AoE handle. Your AoEs start hidden from the players |
+| Show/hide map | Tracker → **Show Map** / **Hide Map** |
 | Light the map (daylight) | Tracker → tick **Lit** (next to Show Map). Maps are dark by default: characters see only tiles within a light's radius, so place lights where the players should see. Ticked is daylight: characters see everything within their sight radius |
-| Recenter all players | Toolbar → **Recenter** |
+| Point all players at a spot | **POINT** → click a tile: every player's view centers there |
+| Throw dice | **DICE** → choose how many of each die → **Roll**. You also see every player's throws here; the label turns gold when one arrives while the mat is closed |
+| Undo / Redo | Ctrl+Z / Ctrl+Y |
 
 ---
 
@@ -388,12 +404,16 @@ When you launch DungeonPy and select **Player**, a dialog asks for your characte
 | Action | How |
 |--------|-----|
 | Move your token | Drag it (only when the DM has enabled movement) |
-| Highlight a tile | Click a floor tile (only when the DM has enabled selection) |
-| Place an AoE | Toolbar → **Add AoE** (only when the DM has enabled AoE placement). The colors include black, e.g. to mark where you want to cast Darkness; the Darkness zone itself is placed by the DM |
+| Highlight a tile | **HL** → click a tile (only when the DM has enabled selection). **CLR** removes your highlights |
+| Place an AoE | **AOE** (only when the DM has enabled AoE placement). The colors include black, e.g. to mark where you want to cast Darkness; the Darkness zone itself is placed by the DM |
 | Remove your AoE | Click the **×** handle on your own AoE |
-| Measure a distance | Toolbar → **Ruler** → drag from one tile to another. Dragging your token also shows how far it has moved. Only you see your measurements |
-| Toggle chat | Toolbar button in the map window |
+| Measure a distance | **RULER** → drag from one tile to another. Dragging your token also shows how far it has moved. Only you see your measurements |
+| Center the view on your token | **CTR** |
+| Throw dice | **DICE** → choose how many of each die → **Roll**. Only you and the DM see the result |
+| Toggle chat | **CHAT** in the map toolbar |
 | Quit | **Quit** button in the chat window, or close the map |
+
+Your map opens once the DM has placed your token and the map is shown; until then only the chat window is open.
 
 You see only the tiles your character can currently see. Tiles you have seen before remain as an almost black memory, and tiles you have never seen are black. On a dark map you see only what a light falls on; the rest of the room stays dark even right next to you. Creatures with the **Invisible** condition are hidden unless your character has **See Invisible** or **True Sight**; creatures with the **Hidden** condition are never visible on your map. A zone of magical **Darkness** shows as solid blackness: you cannot see into it or past it. Standing inside one, your whole map goes black — only the grid, tile highlights and your own token remain — until you step out. The **True Sight** condition sees through it.
 
@@ -408,7 +428,7 @@ DungeonPy uses **TLS-encrypted WebSocket connections** (`wss://`) between the DM
 All connections use TLS. There are two ways to handle the certificate:
 
 **Self-signed certificate (default)**
-On first launch, DungeonPy auto-generates a self-signed RSA-2048 / SHA-256 certificate valid for 10 years, saved as `dm_cert.pem` and `dm_key.pem`. No setup required. Because the certificate is not issued by a trusted CA, players must skip verification by ticking *Skip TLS verification* in the connection dialog (or passing `--insecure`). This is already the default in `player_connect.sh`. One would assume that a software meant to be used for a d&d session among friends wouldn't pose a security risk, but since this is a cruel world:
+On first launch, DungeonPy auto-generates a self-signed RSA-2048 / SHA-256 certificate valid for 10 years, saved as `dm_cert.pem` and `dm_key.pem`. No setup required. Because the certificate is not issued by a trusted CA, players must skip verification by ticking *Skip TLS verification* in the connection dialog (or passing `--insecure`). The box is ticked by default in the launcher. One would assume that a software meant to be used for a d&d session among friends wouldn't pose a security risk, but since this is a cruel world:
 
 **Custom certificate (recommended for internet sessions)**
 If you own a domain and have a certificate from a trusted CA (e.g. Let's Encrypt), pass it to the DM server:
@@ -439,7 +459,7 @@ Even after connecting, players have limited capabilities by default:
 | Place / remove own AoEs | Locked | ✓ per-player toggle |
 | Advance turn, edit combatants, load maps | Never | — (DM only) |
 
-Players cannot spoof another player's identity, claim DM privileges, or connect twice under the same name.
+A player's client cannot act for another player, cannot do what is reserved for the DM, and cannot connect under a name that is already connected.
 
 ### Summary
 
@@ -521,19 +541,28 @@ python3 run_dnd_py.py [--mode MODE] [--dir PATH] [--verbose] [--super_verbose]
                       [--insecure] [--cert FILE] [--key FILE]
 ```
 
+With no flags at all, the graphical launcher opens.
+
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--mode` | `both` | `both` / `map` / `tracker` / `dm` / `player` |
-| `--dir` | `./` | Base directory for assets, maps, and data |
+| `--mode` | `dm` | `dm` (host a session) or `player` (connect to one) |
+| `--dir` | `./` (the binary's own folder in a pre-built release) | Base directory for `Assets/`, `Maps/` and `Savegames/` |
 | `--verbose` | off | Timestamped event logging |
 | `--super_verbose` | off | Per-combatant comparison logs |
+| `--host` | — | Player: the DM's IP address or hostname. Asked for in a dialog if omitted |
+| `--port` | `8765` | WebSocket port |
+| `--name` | — | Player: your character name. Asked for in a dialog if omitted |
+| `--color` | — | Player: highlight color until the Token Composer color is set |
+| `--password` | — | DM: the session password (asked for in the terminal if omitted; blank = none). Player: the password the DM set, if any |
+| `--insecure` | off | Player: skip TLS certificate verification (needed with the default self-signed certificate) |
+| `--cert` / `--key` | `dm_cert.pem` / `dm_key.pem` | DM: TLS certificate and private key; generated on first launch if missing |
 
 ---
 
 ## Future Work
 
 - **Meshnet play** — out-of-the-box support for overlay networks (e.g. Tailscale, ZeroTier) so players can connect without port forwarding
-- **Dice roller** — integrated dice rolling with results broadcast to all players
+- **Public dice rolls** — an option to show a throw to all players (throws are seen by the thrower and the DM today)
 
 ---
 
