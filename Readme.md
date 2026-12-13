@@ -80,8 +80,8 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 - Called automatically when a new player connects; can also be run standalone
 
 ### Session Persistence
-- Full save/load of combatants, map state, light sources, and placed objects
-- Autosave on session events
+- Full save/load of combatants, map state (open doors, revealed traps, each character's explored tiles), light sources, AoEs and placed objects
+- Autosave every two minutes, to four rotating files (`Savegames/autosave_1.json` … `autosave_4.json`)
 
 ### Map Creator
 - Standalone tile-based map editor — draw rooms, walls, doors, and terrain by hand
@@ -473,7 +473,7 @@ Session files are JSON and live in `Savegames/`:
 
 ```json
 {
-  "combatants": [
+  "initiative": [
     { "name": "Aeriael", "initiative": 18, "hp": 30, "conditions": [], "pos": [3, 5],
       "icon": "Aeriael.png", "color": "#228822", "portrait_source": "Elf_09.png", "is_pc": true,
       "sight_radius": null }
@@ -481,7 +481,13 @@ Session files are JSON and live in `Savegames/`:
   "active_index": 0,
   "turn": 1,
   "map_path": "/path/to/Maps/dungeon.txt",
-  "map_visible": true,
+  "door_states": { "22,23": "open" },
+  "iron_door_states": {},
+  "secret_door_states": {},
+  "trap_states": {},
+  "map_objects": [
+    { "pos": [7, 2], "icon": "Chest.png", "width": 1, "height": 1 }
+  ],
   "light_sources": [
     { "pos": [4, 4], "radius": 5, "color": "warm", "alpha": 80 }
   ],
@@ -490,9 +496,14 @@ Session files are JSON and live in `Savegames/`:
       "angle": 0.0, "aperture": 53.0, "color": "red", "owner": null, "hidden": false }
   ],
   "visibility_radius": 10,
-  "map_lit": false
+  "map_lit": false,
+  "explored_tiles": { "Aeriael": [[3, 5], [4, 5]] }
 }
 ```
+
+`initiative` is the list of combatants.
+
+Doors and traps are saved as `"row,column": "open"` or `"closed"`, one table per kind (wooden, iron, secret doors; for a trap, open means revealed), so a session resumes with its doors as they were left. A save made before this was stored loads with every door shut. `explored_tiles` is each character's fog-of-war memory. The map always starts hidden after a load, so the DM can set up before showing it.
 
 `visibility_radius` is the default sight radius in tiles. A combatant's `sight_radius` overrides it for that character; `null` (or absent, as in older saves) means "use the default".
 

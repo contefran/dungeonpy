@@ -561,6 +561,90 @@ def test_save_load_preserves_temp_hp(server, tmp_path):
     assert {c.name: c.temp_hp for c in s2.combatants} == {"Alice": 6, "Bob": 0}
 
 
+def _open_one_of_each(server):
+    """Open a wooden, an iron and a secret door, reveal a trap, and open then
+    shut a second wooden door (shut is a state too, not the absence of one)."""
+    server.process_intent({"action": "toggle_door", "x": 2, "y": 1})
+    server.process_intent({"action": "toggle_door", "x": 3, "y": 2, "tile_type": 4})
+    server.process_intent({"action": "toggle_door", "x": 1, "y": 0, "tile_type": 5})
+    server.process_intent({"action": "toggle_door", "x": 4, "y": 4, "tile_type": 6})
+    server.process_intent({"action": "toggle_door", "x": 7, "y": 7})
+    server.process_intent({"action": "toggle_door", "x": 7, "y": 7})
+
+
+def test_save_load_preserves_doors_and_traps(server, tmp_path):
+    _open_one_of_each(server)
+    path = str(tmp_path / "save.json")
+    server.save_to_file(path)
+    s2 = GameServer(snapshot_interval=0)
+    s2.load_from_file(path)
+    assert s2.door_states == {(1, 2): "open", (7, 7): "closed"}
+    assert s2.iron_door_states == {(2, 3): "open"}
+    assert s2.secret_door_states == {(0, 1): "open"}
+    assert s2.trap_states == {(4, 4): "open"}
+
+
+def test_loaded_doors_reach_the_players_in_the_snapshot(server, tmp_path):
+    _open_one_of_each(server)
+    path = str(tmp_path / "save.json")
+    server.save_to_file(path)
+    s2 = GameServer(snapshot_interval=0)
+    events = s2.process_intent({"action": "load", "path": path})
+    state = next(e for e in events if e["type"] == "snapshot")["state"]
+    assert state["door_states"] == {"1,2": "open", "7,7": "closed"}
+    assert state["iron_door_states"] == {"2,3": "open"}
+    assert state["secret_door_states"] == {"0,1": "open"}
+    assert state["trap_states"] == {"4,4": "open"}
+
+
+def test_loading_a_save_replaces_the_doors_of_the_running_session(server, tmp_path):
+    # Saved with every door shut; a door opened afterwards must not survive
+    # the load of that save.
+    path = str(tmp_path / "save.json")
+    server.save_to_file(path)
+    _open_one_of_each(server)
+    server.process_intent({"action": "load", "path": path})
+    assert server.door_states == {}
+    assert server.iron_door_states == {}
+    assert server.secret_door_states == {}
+    assert server.trap_states == {}
+
+
+def test_a_save_without_door_states_loads_with_every_door_shut(server, tmp_path):
+    import json
+
+    path = tmp_path / "old_save.json"
+    path.write_text(json.dumps({"initiative": [], "turn": 3}))
+    _open_one_of_each(server)
+    server.load_from_file(str(path))
+    assert server.turn == 3
+    assert server.door_states == {}
+    assert server.trap_states == {}
+
+
+def test_malformed_door_entries_in_a_save_are_left_out(server, tmp_path):
+    import json
+
+    path = tmp_path / "edited_save.json"
+    path.write_text(
+        json.dumps(
+            {
+                "initiative": [],
+                "door_states": {
+                    "1,2": "open",
+                    "3": "open",  # not a row,col pair
+                    "a,b": "open",  # not numbers
+                    "4,5": "ajar",  # not a state
+                },
+                "iron_door_states": ["2,3"],  # not a dict at all
+            }
+        )
+    )
+    server.load_from_file(str(path))
+    assert server.door_states == {(1, 2): "open"}
+    assert server.iron_door_states == {}
+
+
 # ---------------------------------------------------------------------------
 # Recenter
 # ---------------------------------------------------------------------------

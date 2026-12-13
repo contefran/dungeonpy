@@ -126,6 +126,31 @@ def _explored_in(events: list) -> dict:
     return found
 
 
+def _states_to_json(states: dict) -> dict:
+    """Door or trap states as JSON: ``{(row, col): state}`` → ``{"row,col": state}``."""
+    return {f"{r},{c}": v for (r, c), v in states.items()}
+
+
+def _states_from_json(data) -> dict:
+    """The reverse of ``_states_to_json()``, for a save file.
+
+    A save is edited by hand now and then, so anything that is not a
+    ``"row,col": "open"|"closed"`` pair is left out rather than trusted.
+    """
+    states = {}
+    if not isinstance(data, dict):
+        return states
+    for key, value in data.items():
+        if value not in ("open", "closed"):
+            continue
+        try:
+            row, col = (int(part) for part in str(key).split(","))
+        except ValueError:
+            continue
+        states[(row, col)] = value
+    return states
+
+
 def _load_map_grid(filepath: str) -> list:
     """Parse a dungeon .txt file into a 2D list of ints."""
 
@@ -339,14 +364,10 @@ class GameServer:
             "combatants": [c.to_dict() for c in self.combatants],
             "active_index": self.active_index,
             "turn": self.turn,
-            "door_states": {f"{r},{c}": v for (r, c), v in self.door_states.items()},
-            "iron_door_states": {
-                f"{r},{c}": v for (r, c), v in self.iron_door_states.items()
-            },
-            "secret_door_states": {
-                f"{r},{c}": v for (r, c), v in self.secret_door_states.items()
-            },
-            "trap_states": {f"{r},{c}": v for (r, c), v in self.trap_states.items()},
+            "door_states": _states_to_json(self.door_states),
+            "iron_door_states": _states_to_json(self.iron_door_states),
+            "secret_door_states": _states_to_json(self.secret_door_states),
+            "trap_states": _states_to_json(self.trap_states),
             "player_selection_locks": dict(self.player_selection_locks),
             "player_move_locks": dict(self.player_move_locks),
             "player_aoe_locks": dict(self.player_aoe_locks),
@@ -448,6 +469,12 @@ class GameServer:
         self.map_visible = False  # always start hidden on session resume
         self.visibility_radius = data.get("visibility_radius", 10)
         self.map_lit = bool(data.get("map_lit", False))
+        # Doors and traps: as saved.  A save from before they were stored has
+        # none, which reads as every door shut and every trap unrevealed.
+        self.door_states = _states_from_json(data.get("door_states"))
+        self.iron_door_states = _states_from_json(data.get("iron_door_states"))
+        self.secret_door_states = _states_from_json(data.get("secret_door_states"))
+        self.trap_states = _states_from_json(data.get("trap_states"))
         self.map_objects = list(data.get("map_objects", []))
         self.light_sources = list(data.get("light_sources", []))
         self.aoe_areas = list(data.get("aoe_areas", []))
@@ -474,6 +501,10 @@ class GameServer:
             "map_path": self.map_path,
             "visibility_radius": self.visibility_radius,
             "map_lit": self.map_lit,
+            "door_states": _states_to_json(self.door_states),
+            "iron_door_states": _states_to_json(self.iron_door_states),
+            "secret_door_states": _states_to_json(self.secret_door_states),
+            "trap_states": _states_to_json(self.trap_states),
             "map_objects": list(self.map_objects),
             "light_sources": list(self.light_sources),
             "aoe_areas": list(self.aoe_areas),
