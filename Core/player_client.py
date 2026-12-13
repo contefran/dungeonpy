@@ -30,6 +30,7 @@ class PlayerClient:
         name: str,
         color: str = "red",
         ssl_context=None,
+        password: str | None = None,
     ):
         self.server = server  # local GameServer mirror (read by MapManager)
         self.host = host
@@ -37,6 +38,9 @@ class PlayerClient:
         self.name = name
         self.color = color
         self._ssl_context = ssl_context
+        self._password = password  # the session password, if the DM set one
+        # Why the DM's server turned the connection down (None if it did not).
+        self.reject_reason: str | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._ws = None  # current live WebSocket (None when disconnected)
         self._running = True
@@ -86,19 +90,19 @@ class PlayerClient:
                     self._ws = ws
 
                     # Handshake
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "type": "hello",
-                                "role": "player",
-                                "name": self.name,
-                                "color": self.color,
-                            }
-                        )
-                    )
+                    hello = {
+                        "type": "hello",
+                        "role": "player",
+                        "name": self.name,
+                        "color": self.color,
+                    }
+                    if self._password:
+                        hello["password"] = self._password
+                    await ws.send(json.dumps(hello))
                     ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=10.0))
                     if not ack.get("ok"):
-                        print(f"[PlayerClient] Rejected: {ack.get('reason')}")
+                        self.reject_reason = ack.get("reason") or "connection refused"
+                        print(f"[PlayerClient] Rejected: {self.reject_reason}")
                         self._running = False
                         break
 

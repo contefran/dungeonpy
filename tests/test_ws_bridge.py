@@ -38,7 +38,7 @@ def bridge(ws_server):
 
 @pytest.fixture
 def bridge_pw(ws_server):
-    """Bridge with a DM password set."""
+    """Bridge with a session password set."""
     b = WSBridge(ws_server, host="localhost", port=0, password="secret")
     b.start()
     yield b
@@ -127,6 +127,103 @@ def test_dm_hello_wrong_password_rejected(bridge_pw):
     ack = run(_test())
     assert ack["ok"] is False
     assert "password" in ack["reason"]
+
+
+async def _hello(bridge, **fields):
+    """Send one hello and return (ack, anything else the server sent after it)."""
+    async with websockets.connect(ws_url(bridge)) as ws:
+        await ws.send(json.dumps({"type": "hello", **fields}))
+        ack = json.loads(await ws.recv())
+        extra = []
+        try:
+            while True:
+                extra.append(json.loads(await asyncio.wait_for(ws.recv(), 0.3)))
+        except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+            pass
+        return ack, extra
+
+
+def test_player_needs_the_session_password(bridge_pw):
+    ack, extra = run(_hello(bridge_pw, role="player", name="Alice"))
+    assert ack["ok"] is False
+    assert "password" in ack["reason"]
+    assert extra == []  # no snapshot, nothing of the session
+
+
+def test_player_with_a_wrong_password_is_rejected(bridge_pw):
+    ack, extra = run(_hello(bridge_pw, role="player", name="Alice", password="Secret"))
+    assert ack["ok"] is False
+    assert "password" in ack["reason"]
+    assert extra == []
+
+
+@pytest.mark.parametrize("not_a_password", [None, 0, True, ["secret"], {"a": 1}, ""])
+def test_a_password_that_is_not_the_right_text_is_rejected(bridge_pw, not_a_password):
+    ack, _ = run(
+        _hello(bridge_pw, role="player", name="Alice", password=not_a_password)
+    )
+    assert ack["ok"] is False
+
+
+def test_player_with_the_session_password_joins(bridge_pw):
+    ack, extra = run(_hello(bridge_pw, role="player", name="Alice", password="secret"))
+    assert ack["ok"] is True
+    assert ack["role"] == "player"
+    assert extra[0]["type"] == "snapshot"
+
+
+def test_without_the_password_one_cannot_learn_who_is_connected(bridge_pw):
+    # Alice is in.  A stranger trying her name must be told "wrong password",
+    # not "name already connected".
+    async def _test():
+        async with websockets.connect(ws_url(bridge_pw)) as alice:
+            await alice.send(
+                json.dumps(
+                    {"type": "hello", "role": "player", "name": "Alice",
+                     "password": "secret"}
+                )
+            )
+            assert json.loads(await alice.recv())["ok"] is True
+            ack, _ = await _hello(bridge_pw, role="player", name="Alice")
+            return ack
+
+    ack = run(_test())
+    assert ack["ok"] is False
+    assert "password" in ack["reason"]
+
+
+def test_a_session_without_a_password_ignores_one_that_is_sent(bridge):
+    ack, _ = run(_hello(bridge, role="player", name="Alice", password="anything"))
+    assert ack["ok"] is True
+
+
+def test_player_client_gives_the_password_and_gets_in(bridge_pw):
+    from Core.player_client import PlayerClient
+
+    client = PlayerClient(
+        server=GameServer(), host=bridge_pw.host, port=bridge_pw.port,
+        name="Alice", password="secret",
+    )
+    client.start()
+    try:
+        assert client._running is True
+        assert client.reject_reason is None
+        assert client._first_snapshot_ready.wait(timeout=5.0)
+    finally:
+        client.stop()
+
+
+@pytest.mark.parametrize("password", [None, "wrong"])
+def test_player_client_without_the_right_password_is_told_why(bridge_pw, password):
+    from Core.player_client import PlayerClient
+
+    client = PlayerClient(
+        server=GameServer(), host=bridge_pw.host, port=bridge_pw.port,
+        name="Alice", password=password,
+    )
+    client.start()  # returns at once: a refusal is final, it is not retried
+    assert client._running is False
+    assert client.reject_reason == "wrong password"
 
 
 def test_unknown_role_rejected(bridge):

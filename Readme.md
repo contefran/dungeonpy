@@ -165,8 +165,8 @@ Launch DungeonPy and a startup dialog appears. Select your role:
 - **Dungeon Master** — opens the tracker, map editor, and hosts a server that players can connect to.
   - **Start a new game** — loads the built-in example session so you can start placing combatants immediately.
   - **Load a previous game** — click **Browse** to pick a save file from `Savegames/` (or anywhere else).
-  - Enter an optional session password (leave blank to allow anyone to join).
-- **Player** — enter your character name and the DM's address, then connect.
+  - Enter an optional session password: players will have to enter it to join (leave blank to allow anyone to join).
+- **Player** — enter your character name, the DM's address and the session password if the DM set one, then connect.
 
 ### Advanced: command-line flags
 
@@ -192,6 +192,7 @@ python3 run_dnd_py.py --mode player --name "Aeriael" --host 192.168.1.10
 | `--name` | Your character name |
 | `--host` | DM's IP address or hostname |
 | `--port` | WebSocket port (default: `8765`) |
+| `--password` | The session password, if the DM set one |
 | `--insecure` | Skip TLS certificate verification (for self-signed certs) |
 
 > Token color is chosen interactively through the Token Composer on first connection — there is no `--color` flag for players.
@@ -378,7 +379,7 @@ Conditions with a duration (e.g. Invisible for 2 rounds) expire automatically at
 
 ### Map — Player
 
-When you launch DungeonPy and select **Player**, a dialog asks for your character name and the DM's address. Once connected:
+When you launch DungeonPy and select **Player**, a dialog asks for your character name, the DM's address and the session password (leave it blank if the DM set none). Once connected:
 
 **First connection** — the Token Composer opens automatically. Pick a portrait from the grid (or click **Browse…**), drag it to position it inside the frame, choose a frame color, and click **Save token**. Your token icon is saved to `Assets/Combatants/` and your identity (color + portrait) is registered with the server. If your chosen color or portrait is already taken by another player you will be prompted to pick a different one.
 
@@ -421,8 +422,9 @@ Players connecting to a trusted certificate do not need `--insecure`.
 ### Password protection
 
 The DM is prompted for a session password on every startup. If set:
-- Players must enter the correct password in the connection dialog to join.
-- A wrong password is rejected at the handshake level — the connection is closed before any game state is transmitted.
+- Players must enter the correct password in the connection dialog (or pass `--password`) to join.
+- A missing or wrong password is rejected at the handshake level — the connection is closed before any game state is transmitted, and the player is told the password was wrong.
+- There is one password for the session. It is the same one a remote DM connection would use, so give it only to people you would trust with the game.
 
 Leaving the password blank disables authentication entirely, which is suitable for a closed group on a trusted LAN but not recommended for internet sessions.
 

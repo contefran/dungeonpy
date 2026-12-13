@@ -333,7 +333,7 @@ def _run_launcher() -> argparse.Namespace | None:
         ],
         [
             sg.Text(
-                "Leave blank to allow anyone to join.",
+                "Players must enter it to join. Blank: anyone can join.",
                 font=("Arial", 9),
                 text_color="gray",
                 pad=(0, (0, 4)),
@@ -345,6 +345,18 @@ def _run_launcher() -> argparse.Namespace | None:
         [
             sg.Text("DM address:", size=(12, 1)),
             sg.Input(_DEFAULT_HOST, key="-HOST-", size=(24, 1)),
+        ],
+        [
+            sg.Text("Password:", size=(12, 1)),
+            sg.Input("", key="-PLAYER_PASS-", password_char="*", size=(24, 1)),
+        ],
+        [
+            sg.Text(
+                "Only if the DM set one.",
+                font=("Arial", 9),
+                text_color="gray",
+                pad=(0, (0, 4)),
+            )
         ],
         [
             sg.Checkbox(
@@ -487,7 +499,7 @@ def _run_launcher() -> argparse.Namespace | None:
         args.host = values["-HOST-"].strip()
         args.color = None  # determined after connect (new) or from save (returning)
         args.insecure = values["-INSECURE-"]
-        args.password = None
+        args.password = values["-PLAYER_PASS-"].strip() or None
         args.load_path = None
 
     return args
@@ -550,7 +562,10 @@ def main():
             "--password",
             type=str,
             default=None,
-            help="DM session password (--mode dm). Prompted if omitted.",
+            help=(
+                "Session password. DM: the one players must give (prompted if "
+                "omitted, blank = none). Player: the one the DM set, if any."
+            ),
         )
         parser.add_argument(
             "--insecure",
@@ -600,6 +615,22 @@ def main():
                     sg.Input(args.host or _DEFAULT_HOST, key="-HOST-", size=(28, 1)),
                 ],
                 [
+                    sg.Text("Password:", size=(10, 1)),
+                    sg.Input(
+                        args.password or "",
+                        key="-PASS-",
+                        password_char="*",
+                        size=(28, 1),
+                    ),
+                ],
+                [
+                    sg.Text(
+                        "Only if the DM set one.",
+                        font=("Arial", 9),
+                        text_color="gray",
+                    )
+                ],
+                [
                     sg.Checkbox(
                         "Skip TLS verification",
                         key="-INSECURE-",
@@ -623,6 +654,7 @@ def main():
             args.host = values["-HOST-"].strip()
             args.color = None  # determined after connect
             args.insecure = values["-INSECURE-"]
+            args.password = values["-PASS-"].strip() or None
             if not args.name or not args.host:
                 sg.popup_error("Name and DM address are required.", title="DungeonPy")
                 sys.exit(1)
