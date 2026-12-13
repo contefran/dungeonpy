@@ -188,3 +188,30 @@ def test_an_update_to_another_combatant_leaves_the_form_alone(tracker):
         {"type": "event", "action": "combatant_updated", "combatant": human.to_dict()}
     )
     assert tracker.window["-COND_Prone-"].value == "typed by the DM"
+
+
+# --------------------------------------------------------- carried light
+
+
+def test_the_form_shows_the_light_a_combatant_carries(tracker):
+    elf, human = tracker.server.combatants
+    elf.carried_light = 8
+    tracker._show_combatant(elf)
+    assert tracker.window["-CARRIED_LIGHT-"].value == 8
+    tracker._show_combatant(human)
+    assert tracker.window["-CARRIED_LIGHT-"].value == 0
+    tracker._show_combatant(elf)
+    tracker._clear_form()
+    assert tracker.window["-CARRIED_LIGHT-"].value == 0
+
+
+def test_moving_the_carried_light_slider_applies_at_once(tracker):
+    tracker._selected_index = 1
+    tracker.handle_event("-CARRIED_LIGHT-", {"-CARRIED_LIGHT-": 12.0}, "")
+    assert tracker.sent == [
+        {"action": "update_combatant", "name": "Human", "fields": {"carried_light": 12}}
+    ]
+    tracker.sent.clear()
+    tracker._selected_index = None
+    tracker.handle_event("-CARRIED_LIGHT-", {"-CARRIED_LIGHT-": 12.0}, "")
+    assert tracker.sent == []  # nobody selected: it waits for "Add New"

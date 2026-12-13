@@ -23,6 +23,7 @@ import PySimpleGUI as sg
 from Core.log_utils import log_msg
 from Core.chat_window import ChatWindow
 from Core.combatant import (
+    CARRIED_LIGHT_MAX,
     DEFAULT_SIGHT_RADIUS,
     DEFAULT_TRUE_SIGHT_RADIUS,
     SIGHT_RADIUS_MAX,
@@ -370,6 +371,7 @@ class Tracker:
         self.window["-SIZE-"].update(c.size)
         self._show_conditions(c)
         self._show_char_sight(c.sight_radius, c.darkvision)
+        self.window["-CARRIED_LIGHT-"].update(value=c.carried_light)
         self._show_hit_points(c)
 
     def _show_conditions(self, c):
@@ -416,6 +418,7 @@ class Tracker:
             self.window[f"-COND_{cond}-"].update(False)
         self._show_char_sight(None, False)
         self._show_true_sight_range(DEFAULT_TRUE_SIGHT_RADIUS, False)
+        self.window["-CARRIED_LIGHT-"].update(value=0)
         self._pending_timers = {}
         self.window.refresh()
 
@@ -672,6 +675,26 @@ class Tracker:
                     font=table_font,
                 ),
                 sg.Text("tiles", font=table_font),
+            ],
+            [
+                sg.Text(
+                    "Carried light:",
+                    font=table_font,
+                    tooltip="A light that moves with the token. 0 = none.\n"
+                    "A torch lights 8 tiles (40 ft), a lantern 12 (60 ft).",
+                ),
+                sg.Slider(
+                    range=(0, CARRIED_LIGHT_MAX),
+                    default_value=0,
+                    orientation="h",
+                    size=(20, 15),
+                    key="-CARRIED_LIGHT-",
+                    enable_events=True,
+                    font=table_font,
+                    tooltip="A light that moves with the token. 0 = none.\n"
+                    "A torch lights 8 tiles (40 ft), a lantern 12 (60 ft).",
+                ),
+                sg.Text("tiles (0 = none)", font=table_font),
             ],
             [
                 sg.Button("Add New"),
@@ -944,6 +967,19 @@ class Tracker:
                     }
                 )
 
+        elif event == "-CARRIED_LIGHT-":
+            # At once for a selected combatant; otherwise it stays in the
+            # form for "Add New".
+            if self._selected_index is not None:
+                c = self.server.combatants[self._selected_index]
+                self._submit(
+                    {
+                        "action": "update_combatant",
+                        "name": c.name,
+                        "fields": {"carried_light": int(values["-CARRIED_LIGHT-"])},
+                    }
+                )
+
         elif event == "-DARKVISION-":
             darkvision = bool(values["-DARKVISION-"])
             # Greys the range controls out or brings them back
@@ -1032,6 +1068,7 @@ class Tracker:
                                         "-TRUE_SIGHT_RANGE-", DEFAULT_TRUE_SIGHT_RADIUS
                                     )
                                 ),
+                                "carried_light": int(values.get("-CARRIED_LIGHT-", 0)),
                             },
                         }
                     )

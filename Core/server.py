@@ -24,6 +24,7 @@ from Core.combatant import (
     DEFAULT_SIGHT_RADIUS,
     SIGHT_RADIUS_MAX,
     SIGHT_RADIUS_MIN,
+    normalize_carried_light,
     normalize_sight_radius,
     normalize_true_sight_radius,
     normalize_temp_hp,
@@ -544,6 +545,20 @@ class GameServer:
             return self.sight_radius_for(combatant)
         return 0
 
+    def carried_lights(self) -> list[dict]:
+        """The lights carried by the tokens on the map, as light sources."""
+        lights = (c.carried_light_source() for c in self.combatants)
+        return [light for light in lights if light]
+
+    def all_lights(self) -> list[dict]:
+        """Every light in effect: the placed sources and the carried ones.
+        This, not ``light_sources``, is what sight and the glows are made of."""
+        return self.light_sources + self.carried_lights()
+
+    def _carried_light_signature(self) -> tuple:
+        """Where the carried lights are and how far they reach."""
+        return tuple((tuple(ls["pos"]), ls["radius"]) for ls in self.carried_lights())
+
     def _sight_zones(self) -> dict:
         """The Darkness and Magical Light in effect (see aoe.sight_zones)."""
         return sight_zones(
@@ -573,7 +588,7 @@ class GameServer:
             self.map_grid,
             los_origin,
             self.unaided_sight_for(c),
-            self.light_sources,
+            self.all_lights(),
             self.door_states,
             self.iron_door_states,
             self.secret_door_states,
@@ -669,6 +684,7 @@ class GameServer:
         if action == "update_combatant" and fields in (
             {"sight_radius"},
             {"true_sight_radius"},
+            {"carried_light"},
         ):
             key = (next(iter(fields)), intent.get("name"))
         now = self._clock()
@@ -789,11 +805,15 @@ class GameServer:
         before = self._history_state() if undoable else None
         is_aoe = action in ("aoe_add", "aoe_update", "aoe_remove")
         zones_before = zone_signature(self.aoe_areas) if is_aoe else None
+        carried_before = self._carried_light_signature()
         events = self._apply_intent(intent)
         # An AoE matters to sight only if it changed the Darkness or the
-        # Magical Light in effect.
-        if action in _SIGHT_ACTIONS or (
-            is_aoe and zone_signature(self.aoe_areas) != zones_before
+        # Magical Light in effect.  A token that carries a light changes what
+        # everybody sees when it moves, appears or goes.
+        if (
+            action in _SIGHT_ACTIONS
+            or (is_aoe and zone_signature(self.aoe_areas) != zones_before)
+            or self._carried_light_signature() != carried_before
         ):
             events = events + self._refresh_explored()
 
@@ -960,6 +980,8 @@ class GameServer:
                         value = bool(value)
                     elif key == "true_sight_radius":
                         value = normalize_true_sight_radius(value)
+                    elif key == "carried_light":
+                        value = normalize_carried_light(value)
                     if hasattr(c, key):
                         setattr(c, key, value)
                 if "Dead" in c.conditions:

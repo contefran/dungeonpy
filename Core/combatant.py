@@ -36,6 +36,24 @@ def normalize_sight_radius(value) -> int | None:
         return None
 
 
+# A light a character carries (a torch, a lantern): the radius in tiles of a
+# light source that moves with its token.  0 = none.  It looks like a default
+# placed light: warm, at the standard intensity.
+CARRIED_LIGHT_MAX = 30
+CARRIED_LIGHT_COLOR = "warm"
+CARRIED_LIGHT_ALPHA = 60
+
+
+def normalize_carried_light(value) -> int:
+    """Clamp a carried light's radius to 0..CARRIED_LIGHT_MAX; junk means none."""
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        return max(0, min(int(value), CARRIED_LIGHT_MAX))
+    except (TypeError, ValueError):
+        return 0
+
+
 def normalize_true_sight_radius(value) -> int:
     """Clamp a True Sight range to the allowed one; junk means the standard range."""
     if value is None or isinstance(value, bool):
@@ -84,6 +102,8 @@ class Combatant:
         darkvision: True if the character sees in the dark, up to that range.
         true_sight_radius: Range in tiles of its True Sight.  It counts only
             while it has the True Sight condition (see ``true_sight_range()``).
+        carried_light: Radius in tiles of the light it carries (0 = none); a
+            light source that moves with the token (see ``carried_light_source()``).
     """
 
     def __init__(
@@ -105,6 +125,7 @@ class Combatant:
         temp_hp=0,
         darkvision=False,
         true_sight_radius=None,
+        carried_light=0,
     ):
         self.name = name
         self.initiative = initiative
@@ -125,6 +146,7 @@ class Combatant:
         self.sight_radius = normalize_sight_radius(sight_radius)  # None → server default
         self.darkvision = bool(darkvision)
         self.true_sight_radius = normalize_true_sight_radius(true_sight_radius)
+        self.carried_light = normalize_carried_light(carried_light)
 
     def to_dict(self) -> dict:
         """Serialise to a JSON-compatible dict (used for save files and wire protocol)."""
@@ -146,6 +168,7 @@ class Combatant:
             "sight_radius": self.sight_radius,
             "darkvision": self.darkvision,
             "true_sight_radius": self.true_sight_radius,
+            "carried_light": self.carried_light,
         }
 
     @classmethod
@@ -169,7 +192,22 @@ class Combatant:
             temp_hp=data.get("temp_hp", 0),
             darkvision=data.get("darkvision", False),
             true_sight_radius=data.get("true_sight_radius"),
+            carried_light=data.get("carried_light", 0),
         )
+
+    def carried_light_source(self) -> dict | None:
+        """The light this combatant carries, as a light source at its token
+        (the centre tile of a large one), or None: no light, or not on the map."""
+        if not self.carried_light or not self.pos:
+            return None
+        half = self.size // 2
+        return {
+            "pos": [self.pos[0] + half, self.pos[1] + half],
+            "radius": self.carried_light,
+            "color": CARRIED_LIGHT_COLOR,
+            "alpha": CARRIED_LIGHT_ALPHA,
+            "carried_by": self.name,
+        }
 
     def true_sight_range(self) -> int:
         """How far this combatant's True Sight reaches right now: its range

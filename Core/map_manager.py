@@ -889,14 +889,15 @@ class MapManager:
         A player sees a glow only on the tiles in sight right now: a light is
         not part of what is remembered about an explored area, so it does not
         show through the fog (and neither does one lit or put out since)."""
-        if not self.server.light_sources or not self.map_data:
+        lights = self.server.all_lights()  # placed and carried
+        if not lights or not self.map_data:
             return
         ts = self.tile_size
         tile_surf = pygame.Surface((ts, ts), pygame.SRCALPHA)
         col0, col1, row0, row1 = self._visible_tiles(screen)
         in_sight = self._current_los if self._player_name else None
         darkness = self._darkness_now()  # swallows light: for the DM's view too
-        for ls in self.server.light_sources:
+        for ls in lights:
             pos = ls.get("pos")
             radius = ls.get("radius", 4)
             color = ls.get("color", "warm")
@@ -1976,6 +1977,7 @@ class MapManager:
         los_origin = [token.pos[0] + s // 2, token.pos[1] + s // 2]
 
         darkness = self._darkness_now()
+        lights = self.server.all_lights()  # placed and carried
         true_sight = token.true_sight_range()
         hidden = hidden_darkness(darkness, los_origin, true_sight)
 
@@ -1990,7 +1992,7 @@ class MapManager:
             tuple(sorted(self.server.secret_door_states.items())),
             tuple(
                 (tuple(ls["pos"]), ls.get("radius", 4))
-                for ls in self.server.light_sources
+                for ls in lights
                 if ls.get("pos")
             ),
             self._darkness_key,
@@ -2009,7 +2011,7 @@ class MapManager:
                 self.map_data,
                 los_origin,
                 self.server.unaided_sight_for(token),
-                self.server.light_sources,
+                lights,
                 self._player_door_states,
                 self._player_iron_door_states,
                 self._player_secret_door_states,

@@ -53,6 +53,7 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 - Right-click pan, minimap, and per-tile fog of war
 - Map objects: place furniture and decorations with configurable width × height in tiles
 - Lighting system: place light sources with configurable radius, color, and intensity; light is blocked by walls and travels in straight lines (LOS-aware). A lit area is seen from any distance, but only along a clear line: light never shows what is behind a wall
+- **Carried light**: the DM can give any character a light of a chosen radius (a torch, a lantern) that moves with its token and lights the way for everyone who can see it
 - **Area of Effect overlays**: place sphere, cone, or line AoEs with configurable size and color; AoE spread is blocked by walls and closed doors (LOS-aware); players can place their own AoEs when permitted by the DM
 - **Ruler**: measure a distance in feet between two tiles (5 ft per tile, diagonals counted 5-10-5); dragging a token shows how far it moves
 - **Dice mat**: the DM and the players throw d4 to d100 from the map window. The server rolls. A throw is seen by whoever threw it and by the DM, not by the other players
@@ -344,6 +345,7 @@ After **loading a saved session** the map starts hidden: click **Show Map** to o
 | Change the initiative order | Select row → **Move Up** / **Move Down** |
 | Give a character Darkvision | Select row → tick **Darkvision** (applies immediately). On a dark map the character then sees everything in line within its range, lit or not |
 | Set the Darkvision range for everyone | **Default Darkvision range** slider (below the map buttons): 12 tiles, i.e. 60 ft, unless you move it |
+| Give a character a torch or lantern | Select row → move the **Carried light** slider (applies immediately; 0 = none). A torch is 8 tiles (40 ft), a lantern 12 (60 ft). The light moves with the token and everyone with a clear line sees what it lights |
 | Give a character True Sight | Select row → tick the **True Sight** condition (with a duration, or blank for permanent). The **True Sight range** slider below the conditions then comes to life: 24 tiles unless you move it (applies immediately). Within that range the character sees in the dark, through magical Darkness, and Invisible creatures |
 | Give a character its own Darkvision range | Select row → with **Darkvision** ticked, untick **Default** next to the slider → move the slider (applies immediately; tick **Default** to go back) |
 | Advance the turn | **Next Char** — moves the active marker down the initiative order |
@@ -501,7 +503,7 @@ Session files are JSON and live in `Savegames/`:
   "initiative": [
     { "name": "Aeriael", "initiative": 18, "hp": 30, "conditions": [], "pos": [3, 5],
       "icon": "Aeriael.png", "color": "#228822", "portrait_source": "Elf_09.png", "is_pc": true,
-      "darkvision": true, "sight_radius": null, "true_sight_radius": 24 }
+      "darkvision": true, "sight_radius": null, "true_sight_radius": 24, "carried_light": 0 }
   ],
   "active_index": 0,
   "turn": 1,
@@ -530,7 +532,7 @@ Session files are JSON and live in `Savegames/`:
 
 Doors and traps are saved as `"row,column": "open"` or `"closed"`, one table per kind (wooden, iron, secret doors; for a trap, open means revealed), so a session resumes with its doors as they were left. A save made before this was stored loads with every door shut. `explored_tiles` is each character's fog-of-war memory. The map always starts hidden after a load, so the DM can set up before showing it.
 
-`true_sight_radius` is the range of the True Sight condition for that character (absent means 24); it counts only while the character has the condition. `darkvision` says whether a character sees in the dark (absent, as in older saves, means no). `visibility_radius` is the default Darkvision range in tiles. A combatant's `sight_radius` overrides it for that character; `null` (or absent) means "use the default". The two key names are older than Darkvision: they used to hold a general sight radius, and are kept so that existing saves still load.
+`carried_light` is the radius in tiles of the light the character carries (0 or absent means none); it is not listed in `light_sources`, which holds only the lights placed on the map. `true_sight_radius` is the range of the True Sight condition for that character (absent means 24); it counts only while the character has the condition. `darkvision` says whether a character sees in the dark (absent, as in older saves, means no). `visibility_radius` is the default Darkvision range in tiles. A combatant's `sight_radius` overrides it for that character; `null` (or absent) means "use the default". The two key names are older than Darkvision: they used to hold a general sight radius, and are kept so that existing saves still load.
 
 ---
 
