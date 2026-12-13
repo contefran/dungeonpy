@@ -102,29 +102,18 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 
 ### Pre-built Binary (recommended)
 
-Download the zip for your platform from the [Releases](../../releases) page. No Python required. There are two packages:
-
-| Package | For | Contents |
-|---------|-----|----------|
-| `dungeonpy-linux.zip` / `dungeonpy-windows.zip` | The **Dungeon Master** | The program, `Assets/`, the example maps and saved sessions |
-| `dungeonpy-player-linux.zip` / `dungeonpy-player-windows.zip` | The **players** | The same program and `Assets/`, with no maps and no saved sessions |
-
-The **player edition** only connects to a DM's session: it opens directly on the connection form and cannot host. Give your players this one. A player's map arrives over the network as the character explores it, so their copy needs no map files, and having none means a curious player cannot open your maps or saves on their own machine.
+Download the zip for your platform from the [Releases](../../releases) page. No Python required.
 
 **Linux**
 ```bash
-unzip dungeonpy-linux.zip            # the DM
+unzip dungeonpy-linux.zip
 cd dungeonpy
-./dungeonpy
-
-unzip dungeonpy-player-linux.zip     # a player
-cd dungeonpy-player
 ./dungeonpy
 ```
 
 **Windows**
 
-Extract `dungeonpy-windows.zip` (DM) or `dungeonpy-player-windows.zip` (player) and double-click `dungeonpy.exe`.
+Extract `dungeonpy-windows.zip` and double-click `dungeonpy.exe`.
 
 ### From Source
 
@@ -184,8 +173,6 @@ Launch DungeonPy and a startup dialog appears. Select your role:
   - **Load a previous game** — the field is pre-filled with the example session (`Savegames/combat_tracker_example.json`); click **Browse** to pick another save file from `Savegames/` (or anywhere else).
   - Enter an optional session password: players will have to enter it to join (leave blank to allow anyone to join).
 - **Player** — enter your character name, the DM's address and the session password if the DM set one, then connect.
-
-In the player edition there is no role to choose: the dialog shows the connection form only.
 
 ### Advanced: command-line flags
 
@@ -481,11 +468,11 @@ Even after connecting, players have limited capabilities by default:
 
 A player's client cannot act for another player, cannot do what is reserved for the DM, and cannot connect under a name that is already connected.
 
-### What a player's copy holds
+### Keeping your maps and sessions to yourself
 
-Give your players the **player edition** (see [Installation](#installation)). It contains no maps and no saved sessions, so they cannot start their own copy as DM and look through yours. Keep your `Maps/` and `Savegames/` folders to yourself.
+The program and its example maps are public; your own maps and saved sessions are yours. A player who had them could start the program as DM and look through them, so do not hand out your `Maps/` and `Savegames/` folders, and do not publish campaign maps where your players can read them. Players need neither folder: their map arrives over the network.
 
-This limits what is on a player's disk, not what reaches their program while playing: a connected player's program still receives the whole map and every creature, and hides what the character cannot see. A player who modifies the program could show it. Sending each player only what their character has seen is planned.
+While playing, a connected player's program still receives the whole map and every creature, and hides what the character cannot see. A player who modifies the program could show it. Sending each player only what their character has seen is planned.
 
 ### Summary
 
