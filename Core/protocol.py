@@ -82,6 +82,104 @@ def validate_intent(intent: dict) -> tuple[bool, str | None]:
 
 
 # ---------------------------------------------------------------------------
+# What a player's map is sent to draw from
+# ---------------------------------------------------------------------------
+# The DM's server works out, for each player, everything their map draws
+# that depends on the whole map, and sends it to that player only
+# ("view_updated" events, and "view" in a snapshot made for that player).
+#
+# Two structures, both plain dicts that must not be modified once made:
+#
+# * the *sight* of a character, internal to the server (GameServer.view_of):
+#     {"visible": frozenset of (col, row), "dark_seen": frozenset of (col, row),
+#      "levels": {(col, row): light level}}
+#
+# * the *player view* built from it (GameServer.player_view_of), which is what
+#   travels and what MapManager draws a player's map from:
+#     {"visible":    frozenset of tiles in sight,
+#      "levels":     {tile: light level} for those tiles,
+#      "dark_shown": frozenset of tiles to paint as solid Darkness,
+#      "blind":      True if the character stands in Darkness it cannot see through,
+#      "lights":     [(light, tiles)] — each light with a glow in sight:
+#                    {"pos", "radius", "color", "alpha"} and the tiles in
+#                    sight its glow falls on,
+#      "aoes":       [(aoe, tiles)] — each AoE to draw: {"id", "color",
+#                    "hidden"} and the tiles to tint}
+#   Lights and AoEs with nothing in the player's sight are not in it.
+#
+# On the wire the tiles are flat lists of numbers, and only the light levels
+# below 1 are listed: a tile in sight that is not listed is fully lit.
+
+EMPTY_VIEW = {"visible": frozenset(), "dark_seen": frozenset(), "levels": {}}
+
+EMPTY_PLAYER_VIEW = {
+    "visible": frozenset(),
+    "levels": {},
+    "dark_shown": frozenset(),
+    "blind": False,
+    "lights": [],
+    "aoes": [],
+}
+
+
+def _flat(tiles) -> list:
+    return [v for tile in sorted(tiles) for v in tile]
+
+
+def _tiles(flat) -> frozenset:
+    return frozenset(zip(flat[0::2], flat[1::2]))
+
+
+def encode_view(view: dict) -> dict:
+    """A player view as JSON-compatible lists."""
+    levels = view["levels"]
+    dim = []
+    for tile in sorted(view["visible"]):
+        level = levels.get(tile, 1.0)
+        if level < 1.0:
+            dim += [tile[0], tile[1], round(level, 3)]
+    return {
+        "visible": _flat(view["visible"]),
+        "dim": dim,
+        "dark_shown": _flat(view.get("dark_shown", ())),
+        "blind": bool(view.get("blind", False)),
+        "lights": [
+            {**light, "tiles": _flat(tiles)} for light, tiles in view.get("lights", ())
+        ],
+        "aoes": [{**aoe, "tiles": _flat(tiles)} for aoe, tiles in view.get("aoes", ())],
+    }
+
+
+def decode_view(data) -> dict:
+    """The reverse of ``encode_view()``.  Junk decodes to an empty view."""
+    try:
+        visible = _tiles(data["visible"])
+        levels = dict.fromkeys(visible, 1.0)
+        dim = data.get("dim", [])
+        for col, row, level in zip(dim[0::3], dim[1::3], dim[2::3]):
+            if (col, row) in levels:
+                levels[(col, row)] = float(level)
+        lights = [
+            ({k: v for k, v in light.items() if k != "tiles"}, _tiles(light["tiles"]))
+            for light in data.get("lights", [])
+        ]
+        aoes = [
+            ({k: v for k, v in aoe.items() if k != "tiles"}, _tiles(aoe["tiles"]))
+            for aoe in data.get("aoes", [])
+        ]
+        return {
+            "visible": visible,
+            "levels": levels,
+            "dark_shown": _tiles(data.get("dark_shown", [])),
+            "blind": bool(data.get("blind", False)),
+            "lights": lights,
+            "aoes": aoes,
+        }
+    except (TypeError, KeyError, ValueError, AttributeError):
+        return dict(EMPTY_PLAYER_VIEW)
+
+
+# ---------------------------------------------------------------------------
 # Message factories
 # ---------------------------------------------------------------------------
 

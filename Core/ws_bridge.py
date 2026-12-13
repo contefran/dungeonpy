@@ -301,6 +301,11 @@ class WSBridge:
                     False,
                     "movement not currently allowed — wait for the DM to enable you",
                 )
+            if not self.server.player_may_stand(client["name"], intent.get("pos")):
+                return False, "you can only move where your character has been able to see"
+        if action == "select":
+            if intent.get("name") not in self.server._shown_names(client["name"]):
+                return False, "players may only select a token they can see"
         if action == "aoe_add":
             if not self.server.player_aoe_locks.get(client["name"]):
                 return (
@@ -354,6 +359,11 @@ class WSBridge:
                     elif intent.get("action") == "chat_message":
                         intent = dict(intent)
                         intent["from"] = client["name"]
+                    elif intent.get("action") == "aoe_add":
+                        # A player's AoE is that player's, whatever the
+                        # program that sent it says.
+                        intent = dict(intent)
+                        intent["owner"] = client["name"]
                     elif intent.get("action") == "dice_roll":
                         intent = dict(intent)
                         intent["from"] = client["name"]
@@ -369,8 +379,36 @@ class WSBridge:
     # Server event → WS broadcast
     # ------------------------------------------------------------------
 
+    _DM_ONLY_EVENTS = frozenset(
+        {
+            "door_toggled",
+            "light_source_added",
+            "light_source_removed",
+            "light_source_moved",
+            "light_source_switched",
+            "aoe_added",
+            "aoe_updated",
+            "aoe_removed",
+            "map_object_added",
+            "map_object_removed",
+            # The creatures and the turn order: a player is sent the tokens
+            # their character sees, with their view (GameServer.tokens_for).
+            "combatant_added",
+            "combatant_updated",
+            "combatant_removed",
+            "token_placed",
+            "token_moved",
+            "turn_advanced",
+            "selection_changed",
+            "selection_cleared",
+        }
+    )
+
     def _on_server_event(self, event: dict):
         """Sync callback registered with server.subscribe(). Runs on the asyncio thread."""
+        if event.get("type") == "snapshot":
+            self._send_snapshot(event)
+            return
         action = event.get("action")
         if action == "identity_claimed":
             # Update the live client record so highlight_tile injections use the new color
@@ -382,7 +420,15 @@ class WSBridge:
                     break
             portrait = event.get("portrait_source", "")
             print(f"[DungeonPy] Player '{name}' claimed identity — chosen color: {color}, portrait: {portrait}")
-            self._loop.create_task(self._broadcast(json.dumps(event)))
+            # To the DM, and to the player whose claim it is (who waits for it)
+            message = json.dumps(event)
+            self._loop.create_task(self._broadcast_dm_only(message))
+            self._loop.create_task(self._send_to_player(message, name))
+        elif action == "player_lock_changed":
+            # A permission concerns the DM and the player it is given to
+            message = json.dumps(event)
+            self._loop.create_task(self._broadcast_dm_only(message))
+            self._loop.create_task(self._send_to_player(message, event.get("name")))
         elif action == "history_applied":
             # What was undone is the DM's business; players just get the snapshot.
             self._loop.create_task(self._broadcast_dm_only(json.dumps(event)))
@@ -411,13 +457,52 @@ class WSBridge:
             roller = event.get("from")
             if roller and roller != "DM":
                 self._loop.create_task(self._send_to_player(message, roller))
-        elif action == "explored_updated":
-            # Only the named player needs their own explored-tile delta
+        elif action == "map_loaded":
+            # Players are told there is a new map, not where the DM keeps it
+            # (their part of it comes in the snapshot that follows).
+            self._loop.create_task(self._broadcast_dm_only(json.dumps(event)))
+            self._loop.create_task(
+                self._broadcast_players(json.dumps({**event, "path": None}))
+            )
+        elif action in self._DM_ONLY_EVENTS:
+            # What a door, a light or an AoE is and where: the players are
+            # sent what their own character sees of it instead (view_updated,
+            # doors_seen), never the thing itself.
+            self._loop.create_task(self._broadcast_dm_only(json.dumps(event)))
+        elif action in ("explored_updated", "view_updated", "doors_seen"):
+            # Only the named player gets what their own character has
+            # explored, what it sees right now, and the doors it has seen
             target = event.get("target")
             if target:
                 self._loop.create_task(self._send_to_player(json.dumps(event), target))
         else:
             self._loop.create_task(self._broadcast(json.dumps(event)))
+
+    def _send_snapshot(self, snapshot: dict):
+        """A snapshot goes to each player with that player's own part in it
+        (explored tiles, current view, chat, tiles to forget) and nobody
+        else's; a DM connection gets it as the server made it.
+
+        The messages are built here and now, while the state is the one the
+        snapshot describes; only the sending is left for later."""
+        messages = []
+        for ws, info in list(self._clients.items()):
+            if info.get("role") == "player":
+                personal = self.server.personal_snapshot(snapshot, info.get("name"))
+                messages.append((ws, json.dumps(personal)))
+            else:
+                messages.append((ws, json.dumps(snapshot)))
+        if messages:
+            self._loop.create_task(self._send_each(messages))
+
+    async def _send_each(self, messages: list):
+        """Send each (connection, message) pair; drop connections that fail."""
+        results = await asyncio.gather(
+            *(ws.send(message) for ws, message in messages), return_exceptions=True
+        )
+        for (ws, _message), result in zip(messages, results):
+            if isinstance(result, Exception):
+                self._connections.discard(ws)
 
     async def _broadcast(self, message: str):
         if not self._connections:
@@ -445,6 +530,15 @@ class WSBridge:
                 await target.send(message)
             except Exception:
                 self._connections.discard(target)
+
+    async def _broadcast_players(self, message: str):
+        players = [
+            ws for ws, info in self._clients.items() if info.get("role") == "player"
+        ]
+        if players:
+            await asyncio.gather(
+                *(ws.send(message) for ws in players), return_exceptions=True
+            )
 
     async def _broadcast_dm_only(self, message: str):
         dm_connections = [

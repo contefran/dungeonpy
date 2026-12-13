@@ -82,6 +82,15 @@ async def dm_hello(ws):
     return ack, snapshot
 
 
+async def next_message(ws):
+    """The next message that is not the player's own view being refreshed
+    (a view is sent whenever it changes, e.g. once the player is connected)."""
+    while True:
+        msg = json.loads(await ws.recv())
+        if msg.get("action") != "view_updated":
+            return msg
+
+
 async def player_hello(ws, name="Alice"):
     """Send player hello and return the hello_ack + initial snapshot."""
     await ws.send(json.dumps({"type": "hello", "role": "player", "name": name}))
@@ -452,7 +461,7 @@ def test_player_move_blocked_when_locked(bridge, ws_server):
             await ws.send(
                 json.dumps({"action": "move_token", "name": "Thorin", "pos": [1, 1]})
             )
-            return json.loads(await ws.recv())
+            return await next_message(ws)
 
     msg = run(_test())
     assert msg["type"] == "error"
@@ -471,11 +480,14 @@ def test_player_move_allowed_when_unlocked(bridge, ws_server):
             await ws.send(
                 json.dumps({"action": "move_token", "name": "Thorin", "pos": [2, 3]})
             )
-            return json.loads(await ws.recv())
+            while True:  # their view, refreshed: it holds their token
+                msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                if msg.get("action") == "view_updated" and msg["tokens"][0]["pos"] == [2, 3]:
+                    return msg
 
     msg = run(_test())
-    assert msg["type"] == "event"
-    assert msg["action"] == "token_moved"
+    assert [t["name"] for t in msg["tokens"]] == ["Thorin"]
+    assert ws_server.combatants[0].pos == [2, 3]
 
 
 def test_set_player_lock_only_for_dm(bridge):
@@ -800,17 +812,19 @@ def test_undo_sends_players_the_snapshot_but_not_what_was_undone(bridge):
                 )
             )
             await dm.send(json.dumps({"action": "undo"}))
-            await dm.send(json.dumps({"action": "advance_turn"}))  # marks the end
+            # marks the end: for the DM a turn, for the player a word from the DM
+            await dm.send(json.dumps({"action": "advance_turn"}))
+            await dm.send(json.dumps({"action": "chat_message", "to": "Thorin", "text": "end"}))
 
-            async def until_turn(ws):
+            async def until(ws, action):
                 seen = []
                 while True:
                     msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
                     seen.append(msg)
-                    if msg.get("action") == "turn_advanced":
+                    if msg.get("action") == action:
                         return seen
 
-            return await until_turn(dm), await until_turn(player)
+            return await until(dm, "turn_advanced"), await until(player, "chat_message")
 
     dm_msgs, player_msgs = run(_test())
 
@@ -822,6 +836,11 @@ def test_undo_sends_players_the_snapshot_but_not_what_was_undone(bridge):
     assert undo_snapshots(player_msgs)[0]["state"]["combatants"] == []
     assert any(m.get("action") == "history_applied" for m in dm_msgs)
     assert not any(m.get("action") == "history_applied" for m in player_msgs)
+    # nor is the player told of the Goblin, or of the turns
+    assert not any(
+        m.get("action") in ("combatant_added", "turn_advanced") for m in player_msgs
+    )
+    assert "Goblin" not in json.dumps(player_msgs)
 
 
 # ---------------------------------------------------------------------------
@@ -839,13 +858,24 @@ _AOE = {
 
 
 def _player_with_aoe_permission(bridge, ws_server, intents, name="Thorin"):
-    """Connect *name* with the AoE lock on, send *intents*, return the replies
-    to each (the first message that answers it: an event or an error)."""
+    """Connect *name* (with a token on the map and the AoE lock on), send
+    *intents*, return the reply to each: an error, or the player's refreshed
+    view, which lists their own AoEs (``own_aoes``).  A player is not sent
+    AoE events: those tell of every AoE on the map."""
+    from Core.combatant import Combatant
+
+    if not any(c.name == name for c in ws_server.combatants):
+        ws_server.combatants.append(Combatant(name, 10, pos=[0, 0]))
 
     async def _test():
         async with websockets.connect(ws_url(bridge)) as ws:
             await player_hello(ws, name)
             ws_server.player_aoe_locks[name] = True
+            try:  # what follows the connection (the first view) is not a reply
+                while True:
+                    await asyncio.wait_for(ws.recv(), timeout=0.2)
+            except asyncio.TimeoutError:
+                pass
             replies = []
             for intent in intents:
                 await ws.send(json.dumps(intent))
@@ -868,7 +898,8 @@ def test_player_can_place_a_black_aoe(bridge, ws_server):
     (reply,) = _player_with_aoe_permission(
         bridge, ws_server, [{**_AOE, "color": "black", "owner": "Thorin"}]
     )
-    assert reply["action"] == "aoe_added"
+    assert reply["action"] == "view_updated"
+    assert [a["color"] for a in reply["own_aoes"]] == ["black"]
     assert ws_server.aoe_areas[0]["color"] == "black"
 
 
@@ -883,7 +914,9 @@ def test_player_can_update_only_their_own_aoe(bridge, ws_server):
             {"action": "aoe_update", "id": dm_aoe, "fields": {"hidden": True}},
         ],
     )
-    assert own["action"] == "aoe_added"
+    assert own["action"] == "view_updated"
+    (own_aoe,) = own["own_aoes"]  # theirs, in full — and not the DM's Darkness
+    assert own_aoe["color"] == "red"
     assert denied["type"] == "error" and "their own" in denied["reason"]
     assert ws_server.aoe_areas[0]["hidden"] is False
 
@@ -893,13 +926,13 @@ def test_player_can_update_only_their_own_aoe(bridge, ws_server):
         [
             {
                 "action": "aoe_update",
-                "id": own["aoe"]["id"],
+                "id": own_aoe["id"],
                 "fields": {"anchor": [4.0, 4.0]},
             }
         ],
     )
-    assert moved["action"] == "aoe_updated"
-    assert moved["aoe"]["anchor"] == [4.0, 4.0]
+    assert moved["action"] == "view_updated"
+    assert moved["own_aoes"][0]["anchor"] == [4.0, 4.0]
 
 
 def test_player_cannot_place_magical_light(bridge, ws_server):

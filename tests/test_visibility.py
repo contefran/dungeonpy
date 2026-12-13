@@ -155,7 +155,7 @@ def test_lighting_the_map_reveals_it_and_undo_takes_that_back(server):
 
     undone = do(server, "undo")
     assert server.map_lit is False and explored(server) == []
-    assert undone[-1]["label"] == "light the map"
+    assert next(e for e in undone if e.get("action") == "history_applied")["label"] == "light the map"
     state = next(e for e in undone if e.get("type") == "snapshot")["state"]
     assert state["map_lit"] is False and len(state["forget_tiles"]["Alice"]) == 12
 

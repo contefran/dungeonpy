@@ -76,7 +76,7 @@ def test_undo_puts_the_light_back_and_takes_back_what_it_showed(server):
     undone = do(server, "undo")
     assert server.light_sources[0]["pos"] == [10, 0]
     assert explored(server) == [8, 9, 10, 11, 12]
-    assert undone[-1]["label"] == "move light"
+    assert next(e for e in undone if e.get("action") == "history_applied")["label"] == "move light"
     do(server, "redo")
     assert server.light_sources[0]["pos"] == [20, 0]
 
@@ -312,7 +312,8 @@ def test_undo_of_lighting_a_light_takes_back_what_it_showed(server):
     undone = do(server, "undo")
     assert server.light_sources[0]["off"] is True
     assert explored(server) == [8, 9, 10, 11, 12]
-    assert undone[-1]["label"] == "light or put out a light"
+    history = next(e for e in undone if e.get("action") == "history_applied")
+    assert history["label"] == "light or put out a light"
 
 
 def test_switching_to_the_state_it_is_in_does_nothing_and_is_no_step(server):

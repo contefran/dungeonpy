@@ -469,6 +469,76 @@ def compute_vision(
     return visible, dark_seen
 
 
+def looked_through(
+    map_grid,
+    origin,
+    visible,
+    candidates,
+    door_states=None,
+    iron_door_states=None,
+    secret_door_states=None,
+    blocked=None,
+) -> set:
+    """Of the tiles in *candidates*, those a viewer at *origin* looks over to
+    see something: the ones lying on a clear straight line from *origin* to a
+    tile in *visible*.
+
+    Used for open doors standing in the dark: the doorway itself is not lit,
+    so it is not in sight, but whoever sees the lit room behind it knows the
+    door is open.  Door states and *blocked* as for compute_los.
+    """
+    origin = (origin[0], origin[1])
+    pending = set(candidates) - set(visible) - {origin}
+    found = set()
+    if not pending:
+        return found
+    is_opaque = _opacity(
+        map_grid, door_states, iron_door_states, secret_door_states, blocked
+    )
+    ox, oy = origin
+    for tx, ty in visible:
+        lo_c, hi_c = (ox, tx) if ox <= tx else (tx, ox)
+        lo_r, hi_r = (oy, ty) if oy <= ty else (ty, oy)
+        on_the_way = [
+            t for t in pending if lo_c <= t[0] <= hi_c and lo_r <= t[1] <= hi_r
+        ]
+        if not on_the_way:
+            continue
+        passed = _tiles_between(ox, oy, tx, ty)
+        hits = [t for t in on_the_way if t in passed]
+        if hits and not any(is_opaque(c, r) for c, r in passed):
+            found.update(hits)
+            pending.difference_update(hits)
+            if not pending:
+                break
+    return found
+
+
+def _tiles_between(x0, y0, x1, y1) -> list:
+    """The tiles a sight line from (x0, y0) to (x1, y1) passes over, both ends
+    left out: the very walk of _clear_line, which is clear exactly when none
+    of these is opaque."""
+    tiles = []
+    if (x0, y0) == (x1, y1):
+        return tiles
+    dx, dy = abs(x1 - x0), abs(y1 - y0)
+    sx = 1 if x1 > x0 else -1
+    sy = 1 if y1 > y0 else -1
+    err = dx - dy
+    cx, cy = x0, y0
+    while True:
+        e2 = 2 * err
+        if e2 > -dy:
+            err -= dy
+            cx += sx
+        if e2 < dx:
+            err += dx
+            cy += sy
+        if cx == x1 and cy == y1:
+            return tiles
+        tiles.append((cx, cy))
+
+
 def _opacity(
     map_grid,
     door_states=None,

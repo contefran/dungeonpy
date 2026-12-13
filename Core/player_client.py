@@ -19,6 +19,7 @@ from typing import Callable
 import websockets
 
 from Core.combatant import DEFAULT_SIGHT_RADIUS, Combatant
+from Core.protocol import decode_view
 
 
 class PlayerClient:
@@ -172,6 +173,18 @@ class PlayerClient:
             Combatant.from_dict(c) for c in state.get("combatants", [])
         ]
         self._first_snapshot_ready.set()
+        if "chat_log" in state:  # only in the snapshot made for this player
+            self.server.chat_log = {self.name: list(state["chat_log"])}
+        if "view" in state:  # the same: what this player's character sees
+            self.server.player_view = decode_view(state["view"])
+        if "active" in state or "selections" in state:
+            # the turn order and the selections, as far as they concern the
+            # tokens this player sees (the combatants were taken just above)
+            self._take_tokens({k: state[k] for k in ("active", "selections") if k in state})
+        if "known_doors" in state:  # and the doors as it last saw them
+            self.server.known_doors = {
+                self.name: self._parse_key_dict(state["known_doors"])
+            }
         self.server.active_index = state.get("active_index", 0)
         self.server.turn = state.get("turn", 1)
         self.server.door_states = self._parse_key_dict(state.get("door_states", {}))
@@ -200,8 +213,53 @@ class PlayerClient:
         self.server.explored_tiles = {
             self.name: {tuple(t) for t in state.get("explored_tiles", [])}
         }
-        if state.get("map_grid"):
-            self.server.map_grid = state["map_grid"]
+        if state.get("map_size"):
+            # The map as this player's character knows it: its size and the
+            # tiles seen so far.  Everything else is blank (0: nothing).
+            cols, rows = state["map_size"]
+            grid = [[0] * cols for _ in range(rows)]
+            self._set_tiles(grid, state.get("map_tiles", []))
+            self.server.map_grid = grid
+        elif state.get("map_grid"):
+            self.server.map_grid = state["map_grid"]  # a whole map (not sent to players)
+
+    def _take_tokens(self, message: dict):
+        """Take what the DM's server sends of the creatures with a view:
+        ``tokens`` (the player's own character and the tokens it sees),
+        ``active`` (whose turn it is, if that token is seen) and
+        ``selections`` (those on tokens seen).
+
+        A token already on the mirror keeps its object and is brought up to
+        date in place, so that a drag of it in progress goes on undisturbed.
+        """
+        if "tokens" in message:
+            current = {c.name: c for c in self.server.combatants}
+            combatants = []
+            for data in message["tokens"]:
+                fresh = Combatant.from_dict(data)
+                kept = current.get(fresh.name)
+                if kept is not None:
+                    kept.__dict__.update(fresh.__dict__)
+                    combatants.append(kept)
+                else:
+                    combatants.append(fresh)
+            self.server.combatants = combatants
+        if "active" in message:
+            names = [c.name for c in self.server.combatants]
+            active = message["active"]
+            self.server.active_index = names.index(active) if active in names else -1
+        if "selections" in message:
+            self.server.player_selections = message["selections"]
+
+    @staticmethod
+    def _set_tiles(grid, flat):
+        """Write the tiles of a flat ``[col, row, tile, ...]`` list into *grid*."""
+        if not grid:
+            return
+        rows, cols = len(grid), len(grid[0])
+        for col, row, tile in zip(flat[0::3], flat[1::3], flat[2::3]):
+            if 0 <= row < rows and 0 <= col < cols:
+                grid[row][col] = tile
 
     @staticmethod
     def _parse_key_dict(d: dict) -> dict:
@@ -349,6 +407,29 @@ class PlayerClient:
         elif action == "explored_updated":
             new_tiles = {tuple(t) for t in event.get("new_tiles", [])}
             self.server.explored_tiles.setdefault(self.name, set()).update(new_tiles)
+            # ...and what those tiles are: the map grows as it is explored
+            self._set_tiles(self.server.map_grid, event.get("tiles", []))
+
+        elif action == "doors_seen":
+            # The character has seen these doors (or traps) as they are now.
+            # A new dict each time: the map notices by that.
+            if event.get("target") == self.name:
+                known = dict(self.server.known_doors.get(self.name, {}))
+                known.update(self._parse_key_dict(event.get("doors", {})))
+                self.server.known_doors = {self.name: known}
+                # a secret door or a trap seen for what it is: the tile changes
+                self._set_tiles(self.server.map_grid, event.get("tiles", []))
+
+        elif action == "view_updated":
+            # What this player's character sees right now, as the DM's
+            # server worked it out; the map draws from it.
+            if event.get("target") == self.name:
+                self.server.player_view = decode_view(event.get("view"))
+                if "own_aoes" in event:  # the player's own AoEs, in full
+                    self.server.aoe_areas = list(event["own_aoes"])
+                if "map_objects" in event:  # the objects on explored tiles
+                    self.server.map_objects = list(event["map_objects"])
+                self._take_tokens(event)
 
         elif action == "visibility_radius_changed":
             self.server.visibility_radius = event.get("radius", DEFAULT_SIGHT_RADIUS)

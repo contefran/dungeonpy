@@ -562,6 +562,7 @@ def test_adding_a_combatant_before_the_map_opens_does_not_try_to_load_its_icon(
     from Core.map_manager import MapManager
 
     pygame.display.quit()  # no map window
+    capsys.readouterr()  # (pygame greets on its first import: not what is tested)
     server = GameServer(snapshot_interval=0)
     mm = MapManager(server, "", map_data=[[1, 1]])
     server.combatants.append(Combatant("Wraith", 10, icon="Wraith.png"))

@@ -424,14 +424,14 @@ def test_player_map_forgets_tiles_and_door_memory_on_its_own_thread():
     mm = MapManager(mirror, "", map_data=[[1] * 6])
     mm._player_name = "Alice"
     mm._explored_tiles = {(0, 0), (1, 0), (2, 0), (3, 0)}
-    mm._player_door_states = {(0, 3): "open", (0, 1): "open"}
+    mirror.known_doors = {"Alice": {(0, 3): "open", (0, 1): "open"}}
 
     mm._sync_from_snapshot({"forget_tiles": {"Alice": [[2, 0], [3, 0]], "Bob": [[0, 0]]}})
     # Nothing is dropped by the event itself, only at the start of a frame.
     assert (3, 0) in mm._explored_tiles
     mm._apply_forgotten_tiles()
     assert mm._explored_tiles == {(0, 0), (1, 0)}
-    assert mm._player_door_states == {(0, 1): "open"}
+    assert mirror.known_doors["Alice"] == {(0, 1): "open"}
 
 
 def test_dm_map_reports_what_was_undone():
@@ -458,10 +458,11 @@ def test_player_map_drops_a_stale_open_door_before_it_leaks_tiles():
     grid = [[int(ch) for ch in line] for line in DOOR_HALL.split()]
     mm = MapManager(mirror, "", map_data=grid)
     mm._player_name = "Alice"
-    mm._player_door_states = {(1, 4): "open"}
+    mirror.known_doors = {"Alice": {(1, 4): "open"}}
 
     mm._update_los()
-    assert mm._player_door_states == {}
+    assert mirror.known_doors["Alice"] == {(1, 4): "closed"}  # seen as it is now
+    assert mm._door_state(3, (1, 4)) == "closed"
     assert (4, 1) in mm._current_los  # the door itself
     assert (5, 1) not in mm._current_los
     assert (5, 1) not in mm._explored_tiles  # not even for one frame

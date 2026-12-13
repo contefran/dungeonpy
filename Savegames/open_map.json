@@ -126,7 +126,7 @@
   ],
   "active_index": 1,
   "turn": 1,
-  "map_path": "/home/zoia/Desktop/Fra/Projects/Dnd_py/Maps/open.txt",
+  "map_path": "Maps/open.txt",
   "visibility_radius": 12,
   "map_objects": [
     {

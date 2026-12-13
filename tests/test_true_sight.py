@@ -251,13 +251,14 @@ def player_map(radius, lit=True, zone=True, conditions=(TRUE_SIGHT,)):
 
 def test_the_zone_is_as_the_tests_assume():
     mm = player_map(10)
-    assert mm._darkness_all == ZONE
+    assert mm.server._sight_zones(CORRIDOR)["darkness"] == ZONE
 
 
 def test_player_sees_into_the_zone_as_far_as_the_range():
     mm = player_map(10)
     assert cols(mm._current_los) == list(range(11))
-    assert mm._darkness_hidden == {(11, 0), (12, 0)}
+    tinted = [cols(tiles) for aoe, tiles in mm._scene_aoes if aoe["color"] == DARKNESS]
+    assert tinted == [[8, 9, 10]]  # the overlay where she sees through
     assert mm._dark_shown == {(11, 0), (12, 0)}  # solid black, the rest overlaid
     assert not mm._blind
 

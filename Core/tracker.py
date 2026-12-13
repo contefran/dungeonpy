@@ -197,6 +197,10 @@ class Tracker:
             self.refresh_table(self._selected_index)
             state = event.get("state", {})
             self._sync_map_ui(state.get("map_path"), state.get("map_visible", False))
+            # A loaded session brings its own conversations (any other
+            # snapshot leaves them as they are: nothing changes then).
+            if self._chat and self._chat.load_history(self.server.chat_log):
+                self.window["-CHAT_NOTIFY-"].update("")
             self._rebuild_chat_tabs()
             # A loaded save brings its own default radius.  Don't move the DM's slider
             # while its own changes are still in flight — the snapshot may predate them.
@@ -314,11 +318,12 @@ class Tracker:
         elif action == "chat_message":
             sender = event.get("from", "DM")
             to_name = event.get("to")
-            text = event.get("text", "")
             # Determine which PC tab to post to
             pc_name = to_name if to_name else sender
             if self._chat:
-                self._chat.receive(pc_name, sender, text)
+                self._chat.receive(
+                    pc_name, sender, self.server.chat_log.get(pc_name, [])
+                )
             if sender != "DM":
                 try:
                     self.window["-CHAT_NOTIFY-"].update("● new message")
@@ -1351,8 +1356,9 @@ class Tracker:
         self._sync_map_ui(self.server.map_path, self.server.map_visible)
         self._sync_default_sight_ui()
 
-        # Open chat window at startup
+        # Open chat window at startup, with the conversations of the session
         self._chat = ChatWindow(submit_fn=self._submit)
+        self._chat.load_history(self.server.chat_log)
         self._chat.open(self._pc_names())
 
         while True:
