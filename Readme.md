@@ -472,7 +472,7 @@ A player's client cannot act for another player, cannot do what is reserved for 
 
 The program and its example maps are public; your own maps and saved sessions are yours. A player who had them could start the program as DM and look through them, so do not hand out your `Maps/` and `Savegames/` folders, and do not publish campaign maps where your players can read them. Players need neither folder: their map arrives over the network.
 
-While playing, a connected player's program is sent only what their character sees of the lights, the areas of effect and the doors: a light with no glow in sight, an area of effect out of sight, a door never seen or changed since are not known to it. It still receives the whole map layout and every creature, and hides what the character cannot see; a player who modifies the program could show those. Sending only the part of the map the character has seen is in progress.
+While playing, a connected player's program is sent only what their character knows of the map: the tiles it has seen, the objects standing on them, the glow of the lights and the areas of effect in sight, the doors as last seen. A room never entered, a secret door never seen open, a trap not yet revealed, a light or an area of effect out of sight are simply not there in the player's program, so a modified program has nothing more to show (it can tell how large the map is, no more). What it does still receive in full is the list of creatures, with their positions and hit points: the program hides those the character cannot see, and a modified one could show them. Cutting that list down the same way is planned.
 
 ### Summary
 

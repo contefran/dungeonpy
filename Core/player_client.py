@@ -209,8 +209,25 @@ class PlayerClient:
         self.server.explored_tiles = {
             self.name: {tuple(t) for t in state.get("explored_tiles", [])}
         }
-        if state.get("map_grid"):
-            self.server.map_grid = state["map_grid"]
+        if state.get("map_size"):
+            # The map as this player's character knows it: its size and the
+            # tiles seen so far.  Everything else is blank (0: nothing).
+            cols, rows = state["map_size"]
+            grid = [[0] * cols for _ in range(rows)]
+            self._set_tiles(grid, state.get("map_tiles", []))
+            self.server.map_grid = grid
+        elif state.get("map_grid"):
+            self.server.map_grid = state["map_grid"]  # a whole map (not sent to players)
+
+    @staticmethod
+    def _set_tiles(grid, flat):
+        """Write the tiles of a flat ``[col, row, tile, ...]`` list into *grid*."""
+        if not grid:
+            return
+        rows, cols = len(grid), len(grid[0])
+        for col, row, tile in zip(flat[0::3], flat[1::3], flat[2::3]):
+            if 0 <= row < rows and 0 <= col < cols:
+                grid[row][col] = tile
 
     @staticmethod
     def _parse_key_dict(d: dict) -> dict:
@@ -358,6 +375,8 @@ class PlayerClient:
         elif action == "explored_updated":
             new_tiles = {tuple(t) for t in event.get("new_tiles", [])}
             self.server.explored_tiles.setdefault(self.name, set()).update(new_tiles)
+            # ...and what those tiles are: the map grows as it is explored
+            self._set_tiles(self.server.map_grid, event.get("tiles", []))
 
         elif action == "doors_seen":
             # The character has seen these doors (or traps) as they are now.
@@ -366,6 +385,8 @@ class PlayerClient:
                 known = dict(self.server.known_doors.get(self.name, {}))
                 known.update(self._parse_key_dict(event.get("doors", {})))
                 self.server.known_doors = {self.name: known}
+                # a secret door or a trap seen for what it is: the tile changes
+                self._set_tiles(self.server.map_grid, event.get("tiles", []))
 
         elif action == "view_updated":
             # What this player's character sees right now, as the DM's
@@ -374,6 +395,8 @@ class PlayerClient:
                 self.server.player_view = decode_view(event.get("view"))
                 if "own_aoes" in event:  # the player's own AoEs, in full
                     self.server.aoe_areas = list(event["own_aoes"])
+                if "map_objects" in event:  # the objects on explored tiles
+                    self.server.map_objects = list(event["map_objects"])
 
         elif action == "visibility_radius_changed":
             self.server.visibility_radius = event.get("radius", DEFAULT_SIGHT_RADIUS)

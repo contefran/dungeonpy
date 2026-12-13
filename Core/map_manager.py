@@ -196,6 +196,9 @@ class MapManager:
         self.initial_token_pos = None
         self.ui_font = None
         self._minimap_surface = None
+        # True when map tiles have arrived since the minimap image was made
+        # (a player's map grows as it is explored).
+        self._minimap_stale = False
         self.active_tool: str = "select"  # "select" | "highlight" | "ruler" | ...
         # Tile (col, row) where a ruler drag started; None when not measuring.
         # Measurements are local: they never go through the server.
@@ -1021,15 +1024,10 @@ class MapManager:
                 screen.blit(surf, (c * ts + ox, r * ts + oy))
 
         def _paint(aoe_dict):
-            tiles = _aoe_tiles(
-                aoe_dict,
-                rows,
-                cols,
-                self.map_data,
-                self.server.door_states,
-                self.server.iron_door_states,
-                self.server.secret_door_states,
-            )
+            # The DM's map: the AoE as it is.  A player's map only draws
+            # this way the preview of an AoE being placed, dragged or turned:
+            # on the tiles it has, through the doors as last seen.
+            tiles = _aoe_tiles(aoe_dict, rows, cols, self.map_data, *self._door_dicts())
             # Where Darkness and Magical Light overlap they cancel: neither
             # is drawn there.
             if is_active_darkness(aoe_dict) or is_active_magical_light(aoe_dict):
@@ -1360,6 +1358,21 @@ class MapManager:
             # Only relevant in player mode; accumulate into local explored set
             new_tiles = {tuple(t) for t in event.get("new_tiles", [])}
             self._explored_tiles.update(new_tiles)
+            if event.get("tiles"):
+                self._minimap_stale = True  # the map itself has grown
+
+        elif action == "doors_seen":
+            if event.get("tiles"):
+                self._minimap_stale = True
+
+        elif action == "view_updated":
+            # The objects on explored tiles come with the view: have their
+            # images ready.
+            if pygame.get_init():
+                for obj in self.server.map_objects:
+                    icon = obj.get("icon")
+                    if icon and icon not in self.object_icons:
+                        self.load_object_icon(icon)
 
         elif action == "map_loaded":
             # Map coords are now meaningless for old fog state — full reset
@@ -1461,8 +1474,15 @@ class MapManager:
 
     def _sync_from_snapshot(self, state):
         """Rebuild local view state from a server snapshot (e.g. after load or initial connect)."""
-        if state.get("map_grid"):
-            self.map_data = state["map_grid"]
+        # The DM's snapshot holds the whole map.  A player's holds the tiles
+        # the character has seen, which the mirror keeps as a grid, blank
+        # elsewhere; later tiles are written into that same grid as they are
+        # explored (see handle_server_event), so the map keeps the object.
+        grid = state.get("map_grid")
+        if not grid and state.get("map_size"):
+            grid = self.server.map_grid
+        if grid:
+            self.map_data = grid
             import pygame as _pg
 
             if _pg.get_init():
@@ -2053,6 +2073,20 @@ class MapManager:
                     (col * ts + self.offset_x, row * ts + self.offset_y, ts, ts),
                 )
 
+    def _door_dicts(self) -> tuple:
+        """The three door-state dicts (wooden, iron, secret) this map goes
+        by: for the DM the true ones; for a player what the character last
+        saw of each door (one dict, the same for the three kinds: a tile is
+        only one kind)."""
+        if self._player_name:
+            known = self.server.known_doors.get(self._player_name, {})
+            return known, known, known
+        return (
+            self.server.door_states,
+            self.server.iron_door_states,
+            self.server.secret_door_states,
+        )
+
     def _door_state(self, tile: int, key) -> str | None:
         """The state to draw the door or trap of type *tile* on *key*
         ``(row, col)`` in: for the DM the one it is in; for a player the one
@@ -2557,6 +2591,9 @@ class MapManager:
         return self._minimap_fog_surface
 
     def draw_minimap(self, screen):
+        if self._minimap_stale:
+            self._minimap_stale = False
+            self._build_minimap_surface()
         rect = self._minimap_rect()
         if rect is None:
             return

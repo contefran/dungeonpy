@@ -384,6 +384,8 @@ class WSBridge:
             "aoe_added",
             "aoe_updated",
             "aoe_removed",
+            "map_object_added",
+            "map_object_removed",
         }
     )
 
@@ -432,6 +434,13 @@ class WSBridge:
             roller = event.get("from")
             if roller and roller != "DM":
                 self._loop.create_task(self._send_to_player(message, roller))
+        elif action == "map_loaded":
+            # Players are told there is a new map, not where the DM keeps it
+            # (their part of it comes in the snapshot that follows).
+            self._loop.create_task(self._broadcast_dm_only(json.dumps(event)))
+            self._loop.create_task(
+                self._broadcast_players(json.dumps({**event, "path": None}))
+            )
         elif action in self._DM_ONLY_EVENTS:
             # What a door, a light or an AoE is and where: the players are
             # sent what their own character sees of it instead (view_updated,
@@ -498,6 +507,15 @@ class WSBridge:
                 await target.send(message)
             except Exception:
                 self._connections.discard(target)
+
+    async def _broadcast_players(self, message: str):
+        players = [
+            ws for ws, info in self._clients.items() if info.get("role") == "player"
+        ]
+        if players:
+            await asyncio.gather(
+                *(ws.send(message) for ws in players), return_exceptions=True
+            )
 
     async def _broadcast_dm_only(self, message: str):
         dm_connections = [

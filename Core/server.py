@@ -481,6 +481,17 @@ class GameServer:
             "view": encode_view(self.player_view_of(self._get(player_name))),
             "known_doors": _states_to_json(self.known_doors.get(player_name, {})),
             "chat_log": list(self.chat_log.get(player_name, [])),
+            # The map: only the tiles the character has seen (see
+            # known_tile), not the grid, nor where the DM keeps the file.
+            "map_grid": None,
+            "map_path": None,
+            "map_size": (
+                [len(self.map_grid[0]), len(self.map_grid)] if self.map_grid else None
+            ),
+            "map_tiles": self._known_tiles(
+                player_name, self.explored_tiles.get(player_name, ())
+            ),
+            "map_objects": self._objects_for(player_name),
             # Of the lights, the AoEs and the doors a player is sent what
             # the view and known_doors hold, and the AoEs that are their own
             # (to move, turn, hide or remove them): not the lists themselves,
@@ -492,6 +503,48 @@ class GameServer:
             "secret_door_states": {},
             "trap_states": {},
         }
+
+    def known_tile(self, player_name: str, col: int, row: int) -> int:
+        """The tile at (col, row) as *player_name* knows it: what it is,
+        except that a secret door is a wall and a trap is plain floor until
+        the character has seen it open (revealed) — see learn_doors()."""
+        tile = self.map_grid[row][col]
+        if tile in (5, 6) and (row, col) not in self.known_doors.get(player_name, {}):
+            return 2 if tile == 5 else 1
+        return tile
+
+    def _known_tiles(self, player_name: str, tiles) -> list:
+        """*tiles* (col, row) as a flat ``[col, row, tile, ...]`` list of what
+        *player_name* knows them to be.  This is how map tiles are sent."""
+        if not self.map_grid:
+            return []
+        rows, cols = len(self.map_grid), len(self.map_grid[0])
+        flat = []
+        for col, row in sorted(tiles):
+            if 0 <= row < rows and 0 <= col < cols:
+                flat += [col, row, self.known_tile(player_name, col, row)]
+        return flat
+
+    def _objects_for(self, player_name: str) -> list:
+        """The map objects *player_name* knows of: those standing on at
+        least one tile the character has explored."""
+        explored = self.explored_tiles.get(player_name)
+        if not explored:
+            return []
+        known = []
+        for obj in self.map_objects:
+            pos = obj.get("pos")
+            if not pos:
+                continue
+            side = obj.get("size", 1)  # older saves: square objects
+            width, height = obj.get("width", side), obj.get("height", side)
+            if any(
+                (pos[0] + dc, pos[1] + dr) in explored
+                for dc in range(width)
+                for dr in range(height)
+            ):
+                known.append(dict(obj))
+        return known
 
     def _own_aoes(self, player_name: str) -> list:
         """The AoEs *player_name* placed, in full."""
@@ -1130,28 +1183,39 @@ class GameServer:
                         "action": "doors_seen",
                         "target": c.name,
                         "doors": _states_to_json(learned),
+                        # the tiles themselves: a secret door or a trap seen
+                        # for what it is was a wall or plain floor until now
+                        "tiles": self._known_tiles(
+                            c.name, [(col, row) for row, col in learned]
+                        ),
                     }
                 )
+            # A tile in sight is a tile explored, and its player has been
+            # sent it.  The fog record is normally up to date by now (see
+            # _refresh_explored); this is the net under it.
+            events += self._update_explored(c.name, c.pos, zones)
             player_view = self.player_view_of(c)
-            own = self._own_aoes(c.name)
+            mine = (self._own_aoes(c.name), self._objects_for(c.name))
             sent = self._views_sent.get(c.name)
-            if sent is not None and sent[0] is player_view and sent[1] == own:
+            if sent is not None and sent[0] is player_view and sent[1] == mine:
                 continue
-            self._views_sent[c.name] = (player_view, own)
-            if sent is not None and sent[0] == player_view and sent[1] == own:
+            self._views_sent[c.name] = (player_view, mine)
+            if sent is not None and sent[0] == player_view and sent[1] == mine:
                 continue  # worked out again, and the same as before
-            events.append(self._view_event(c.name, player_view, own))
+            events.append(self._view_event(c.name, player_view, *mine))
         for name in [n for n in self._views_sent if n not in followed]:
             del self._views_sent[name]
             self._view_cache.pop(name, None)
             self._player_view_cache.pop(name, None)
             events.append(
-                self._view_event(name, EMPTY_PLAYER_VIEW, self._own_aoes(name))
+                self._view_event(
+                    name, EMPTY_PLAYER_VIEW, self._own_aoes(name), self._objects_for(name)
+                )
             )
         return events
 
     @staticmethod
-    def _view_event(name: str, view: dict, own_aoes: list) -> dict:
+    def _view_event(name: str, view: dict, own_aoes: list, map_objects: list) -> dict:
         return {
             "type": "event",
             "action": "view_updated",
@@ -1159,6 +1223,8 @@ class GameServer:
             "view": encode_view(view),
             # the player's own AoEs, in full: theirs to move, turn, hide, remove
             "own_aoes": own_aoes,
+            # the map objects standing on tiles the character has explored
+            "map_objects": map_objects,
         }
 
     def _update_explored(self, name: str, pos, zones=None) -> list[dict]:
@@ -1182,6 +1248,9 @@ class GameServer:
                 "action": "explored_updated",
                 "target": name,
                 "new_tiles": [list(t) for t in new_tiles],
+                # what those tiles are, as the player knows them: the only
+                # way map tiles reach a player's program
+                "tiles": self._known_tiles(name, new_tiles),
             }
         ]
 
