@@ -110,6 +110,7 @@ class Game:
 
         self.server = GameServer(
             combatants_dir=os.path.join(self.dir_path, "Assets", "Combatants"),
+            base_dir=self.dir_path,
         )
         self.bridge = WSBridge(
             self.server,

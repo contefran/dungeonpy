@@ -226,7 +226,8 @@ class GameServer:
             the lights placed on the map.  One with ``"off": True`` is put out:
             it stays where it is but lights nothing (see ``all_lights()``).
         map_grid: 2-D tile grid loaded from the active ``.txt`` map file.
-        map_path: Absolute path to the loaded map file.
+        map_path: Absolute path to the loaded map file.  In a save file it is
+            written relative to ``base_dir`` when the map is inside it.
         map_visible: Whether the map window is currently shown to players.
         map_lit: False (the default) = a dark map: a character sees what a
             light falls on, and with Darkvision whatever is within its range.
@@ -241,8 +242,14 @@ class GameServer:
         snapshot_interval: int = 50,
         combatants_dir: str = "",
         clock=time.monotonic,
+        base_dir: str | None = None,
     ):
         self._combatants_dir = combatants_dir  # used to check icon filename uniqueness
+        # The program's folder (the one holding Maps/, Savegames/, Assets/).
+        # A save names its map relative to it, so that it loads wherever the
+        # program is started from and on another machine.  None: no such
+        # folder is known and paths are taken as they are.
+        self.base_dir = base_dir
         self._clock = clock  # seconds; only used to merge gestures into one undo step
         # Undo history: each step holds the state to go back (or forward) to.
         self._undo_stack: list[dict] = []
@@ -512,7 +519,7 @@ class GameServer:
         self.combatants = [Combatant.from_dict(c) for c in data.get("initiative", [])]
         self.active_index = data.get("active_index", 0)
         self.turn = data.get("turn", 1)
-        self.map_path = data.get("map_path")
+        self.map_path = self._resolve_map_path(data.get("map_path"))
         self.map_visible = False  # always start hidden on session resume
         self.visibility_radius = data.get("visibility_radius", DEFAULT_SIGHT_RADIUS)
         self.map_lit = bool(data.get("map_lit", False))
@@ -536,6 +543,49 @@ class GameServer:
         else:
             self.map_grid = None
 
+    def _resolve_map_path(self, saved) -> str | None:
+        """Where the map a save names is on this machine.
+
+        A relative path is taken from the program's folder (``base_dir``),
+        then, as before, from the folder the program was started in.  A path
+        that leads nowhere (an absolute path written on another machine, or
+        before the folder was moved) is looked for by its file name in the
+        program's ``Maps/`` folder.  If the map is not found anywhere the
+        saved path is kept, so that saving again does not lose it.
+        """
+        if not saved or not isinstance(saved, str):
+            return None
+        candidates = []
+        if os.path.isabs(saved):
+            candidates.append(saved)
+        else:
+            if self.base_dir:
+                candidates.append(os.path.join(self.base_dir, saved))
+            candidates.append(saved)
+        if self.base_dir:
+            # the file name alone, whichever kind of slashes the path was written with
+            name = saved.replace("\\", "/").rsplit("/", 1)[-1]
+            candidates.append(os.path.join(self.base_dir, "Maps", name))
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return os.path.abspath(candidate)
+        return saved
+
+    def _portable_map_path(self) -> str | None:
+        """The map path as a save should hold it: relative to the program's
+        folder, with forward slashes, when the map is inside that folder;
+        otherwise as it is."""
+        path = self.map_path
+        if not path or not self.base_dir:
+            return path
+        try:
+            relative = os.path.relpath(os.path.abspath(path), os.path.abspath(self.base_dir))
+        except ValueError:  # on another drive (Windows)
+            return path
+        if relative == os.pardir or relative.startswith(os.pardir + os.sep):
+            return path  # outside the program's folder
+        return relative.replace(os.sep, "/")
+
     def save_to_file(self, filepath: str):
         """Persist the current session state to a JSON file.
 
@@ -546,7 +596,7 @@ class GameServer:
             "initiative": [c.to_dict() for c in self.combatants],
             "active_index": self.active_index,
             "turn": self.turn,
-            "map_path": self.map_path,
+            "map_path": self._portable_map_path(),
             "visibility_radius": self.visibility_radius,
             "map_lit": self.map_lit,
             "door_states": _states_to_json(self.door_states),
@@ -1264,6 +1314,7 @@ class GameServer:
             path = intent.get("path")
             if not path or not os.path.isfile(path):
                 return []
+            path = os.path.abspath(path)
             self.map_path = path
             self.map_grid = _load_map_grid(path)
             # Keep PCs only, reset their state for the new map

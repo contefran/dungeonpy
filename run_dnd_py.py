@@ -43,6 +43,89 @@ if getattr(sys, "frozen", False):
 else:
     _DEFAULT_DIR = "./"
 
+# The player edition is the same program packaged without maps and saves,
+# with this (empty) file beside it.  It only connects to a DM's session: the
+# launcher shows the connection form alone and DM mode is refused.  This is
+# packaging, not protection: what keeps a player from exploring a map is that
+# the package holds no maps and no saves.
+PLAYER_EDITION_MARKER = "player_edition"
+
+
+def _is_player_edition(base_dir: str | None = None) -> bool:
+    """True if the program was packaged as the player edition."""
+    return os.path.isfile(os.path.join(base_dir or _DEFAULT_DIR, PLAYER_EDITION_MARKER))
+
+
+def _build_parser(player_only: bool = False) -> argparse.ArgumentParser:
+    """The command-line parser.  In the player edition the mode defaults to
+    ``player`` (``--mode dm`` is refused by ``_parse_args``)."""
+    parser = argparse.ArgumentParser(description="Run the D&D Map and Tracker system.")
+    parser.add_argument(
+        "--mode",
+        choices=["dm", "player"],
+        default="player" if player_only else "dm",
+        help="dm: host a session.  player: connect to a DM's server.",
+    )
+    parser.add_argument(
+        "--dir",
+        type=str,
+        default=_DEFAULT_DIR,
+        help="Base directory for maps, data, and textures.",
+    )
+    parser.add_argument("--verbose", action="store_true", help="Enable verbose logging.")
+    parser.add_argument(
+        "--super_verbose", action="store_true", help="Enable extra-verbose logging."
+    )
+    parser.add_argument(
+        "--host", type=str, default=None, help="DM's IP address (--mode player)."
+    )
+    parser.add_argument(
+        "--port", type=int, default=8765, help="WebSocket port (default: 8765)."
+    )
+    parser.add_argument(
+        "--name",
+        type=str,
+        default=None,
+        help="Your character name (--mode player).",
+    )
+    parser.add_argument(
+        "--password",
+        type=str,
+        default=None,
+        help=(
+            "Session password. DM: the one players must give (prompted if "
+            "omitted, blank = none). Player: the one the DM set, if any."
+        ),
+    )
+    parser.add_argument(
+        "--insecure",
+        action="store_true",
+        help="Skip TLS certificate verification (--mode player).",
+    )
+    parser.add_argument(
+        "--cert",
+        type=str,
+        default=None,
+        help="Path to TLS certificate (--mode dm).",
+    )
+    parser.add_argument(
+        "--key", type=str, default=None, help="Path to TLS private key (--mode dm)."
+    )
+    return parser
+
+
+def _parse_args(argv, player_only: bool = False) -> argparse.Namespace:
+    """Parse the command line; the player edition refuses to host."""
+    parser = _build_parser(player_only)
+    args = parser.parse_args(argv)
+    if player_only and args.mode == "dm":
+        parser.error(
+            "this is the player edition of DungeonPy: it connects to a DM's "
+            "session and cannot host one. Use the full package to run as DM."
+        )
+    return args
+
+
 # Pre-filled DM address in the player dialogs: the usual case while testing
 # is a DM running on this same machine.
 _DEFAULT_HOST = "127.0.0.1"
@@ -258,8 +341,13 @@ def _run_picker_mode(argv):
         ).mainloop()
 
 
-def _run_launcher() -> argparse.Namespace | None:
-    """Show the startup mode-selection dialog. Returns a populated Namespace or None if cancelled."""
+def _run_launcher(player_only: bool = False) -> argparse.Namespace | None:
+    """Show the startup dialog. Returns a populated Namespace or None if cancelled.
+
+    Normally it asks for the mode (DM or player) and shows that mode's fields.
+    With *player_only* (the player edition) there is no choice to make: only
+    the connection form is shown.
+    """
     import PySimpleGUI as sg
 
     _prev_theme = sg.theme()
@@ -360,31 +448,46 @@ def _run_launcher() -> argparse.Namespace | None:
         ],
     ]
 
+    if player_only:
+        mode_rows = [
+            [sg.Text("Connect to your DM's session", pad=(0, (8, 8)))],
+            [sg.Column(player_fields, key="-PLAYER_COL-", pad=(0, (8, 0)))],
+        ]
+    else:
+        mode_rows = [
+            [
+                sg.Radio(
+                    "Dungeon Master",
+                    "MODE",
+                    key="-MODE_DM-",
+                    default=True,
+                    enable_events=True,
+                    pad=(0, (10, 2)),
+                )
+            ],
+            [
+                sg.Radio(
+                    "Player",
+                    "MODE",
+                    key="-MODE_PLAYER-",
+                    enable_events=True,
+                    pad=(0, (2, 10)),
+                )
+            ],
+            [sg.HorizontalSeparator()],
+            [sg.Column(dm_fields, key="-DM_COL-", visible=True, pad=(0, (8, 0)))],
+            [
+                sg.Column(
+                    player_fields, key="-PLAYER_COL-", visible=False, pad=(0, (8, 0))
+                )
+            ],
+        ]
+
+    title = "DungeonPy — Player" if player_only else "DungeonPy"
     layout = [
-        [sg.Text("DungeonPy", font=("Arial", 16, "bold"), pad=(0, (0, 8)))],
+        [sg.Text(title, font=("Arial", 16, "bold"), pad=(0, (0, 8)))],
         [sg.HorizontalSeparator()],
-        [
-            sg.Radio(
-                "Dungeon Master",
-                "MODE",
-                key="-MODE_DM-",
-                default=True,
-                enable_events=True,
-                pad=(0, (10, 2)),
-            )
-        ],
-        [
-            sg.Radio(
-                "Player",
-                "MODE",
-                key="-MODE_PLAYER-",
-                enable_events=True,
-                pad=(0, (2, 10)),
-            )
-        ],
-        [sg.HorizontalSeparator()],
-        [sg.Column(dm_fields, key="-DM_COL-", visible=True, pad=(0, (8, 0)))],
-        [sg.Column(player_fields, key="-PLAYER_COL-", visible=False, pad=(0, (8, 0)))],
+        *mode_rows,
         [sg.HorizontalSeparator()],
         [
             sg.Push(),
@@ -438,7 +541,7 @@ def _run_launcher() -> argparse.Namespace | None:
                 _show_path_end(window)
 
         elif event == "Launch":
-            if values["-MODE_PLAYER-"]:
+            if player_only or values["-MODE_PLAYER-"]:
                 name = values["-NAME-"].strip()
                 host = values["-HOST-"].strip()
                 if not name or not host:
@@ -447,7 +550,7 @@ def _run_launcher() -> argparse.Namespace | None:
                     )
                     continue
             if (
-                values["-MODE_DM-"]
+                values.get("-MODE_DM-")
                 and values.get("-LOAD_GAME-")
                 and not (values.get("-LOAD_PATH-") or "").strip()
             ):
@@ -467,7 +570,7 @@ def _run_launcher() -> argparse.Namespace | None:
         key=None,
     )
 
-    if values["-MODE_DM-"]:
+    if values.get("-MODE_DM-") and not player_only:
         args.mode = "dm"
         args.host = None
         args.password = values["-DM_PASS-"].strip() or None
@@ -498,68 +601,11 @@ def main():
     # No arguments → show the graphical launcher.
     if len(sys.argv) == 1:
         _load_fonts(_DEFAULT_DIR)
-        args = _run_launcher()
+        args = _run_launcher(player_only=_is_player_edition())
         if args is None:
             return
     else:
-        parser = argparse.ArgumentParser(
-            description="Run the D&D Map and Tracker system."
-        )
-        parser.add_argument(
-            "--mode",
-            choices=["dm", "player"],
-            default="dm",
-            help="dm: host a session.  player: connect to a DM's server.",
-        )
-        parser.add_argument(
-            "--dir",
-            type=str,
-            default=_DEFAULT_DIR,
-            help="Base directory for maps, data, and textures.",
-        )
-        parser.add_argument(
-            "--verbose", action="store_true", help="Enable verbose logging."
-        )
-        parser.add_argument(
-            "--super_verbose", action="store_true", help="Enable extra-verbose logging."
-        )
-        parser.add_argument(
-            "--host", type=str, default=None, help="DM's IP address (--mode player)."
-        )
-        parser.add_argument(
-            "--port", type=int, default=8765, help="WebSocket port (default: 8765)."
-        )
-        parser.add_argument(
-            "--name",
-            type=str,
-            default=None,
-            help="Your character name (--mode player).",
-        )
-        parser.add_argument(
-            "--password",
-            type=str,
-            default=None,
-            help=(
-                "Session password. DM: the one players must give (prompted if "
-                "omitted, blank = none). Player: the one the DM set, if any."
-            ),
-        )
-        parser.add_argument(
-            "--insecure",
-            action="store_true",
-            help="Skip TLS certificate verification (--mode player).",
-        )
-        parser.add_argument(
-            "--cert",
-            type=str,
-            default=None,
-            help="Path to TLS certificate (--mode dm).",
-        )
-        parser.add_argument(
-            "--key", type=str, default=None, help="Path to TLS private key (--mode dm)."
-        )
-
-        args = parser.parse_args()
+        args = _parse_args(sys.argv[1:], player_only=_is_player_edition())
         _load_fonts(args.dir)
 
         # DM: prompt for password if not provided on the command line.

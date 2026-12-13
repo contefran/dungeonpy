@@ -23,8 +23,10 @@ jobs:
         include:
           - os: ubuntu-22.04
             artifact: dungeonpy-linux
+            player_artifact: dungeonpy-player-linux
           - os: windows-latest
             artifact: dungeonpy-windows
+            player_artifact: dungeonpy-player-windows
 
     runs-on: ${{ matrix.os }}
 
@@ -44,6 +46,27 @@ jobs:
 
       - name: Build with PyInstaller
         run: pyinstaller dungeonpy.spec --noconfirm
+
+      # ── Player edition ────────────────────────────────────────────────
+      # The same program without maps and saves, for the players: it only
+      # connects to a DM's session.  It is staged from the bare program,
+      # before anything is added to it, so it never holds a map or a save.
+      # The (empty) marker file makes the program open on the connection
+      # form and refuse to host.
+      - name: Stage player edition (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cp -r dist/dungeonpy dist/dungeonpy-player
+          cp -r Assets dist/dungeonpy-player/
+          touch dist/dungeonpy-player/player_edition
+
+      - name: Stage player edition (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Copy-Item -Recurse -Force dist\dungeonpy dist\dungeonpy-player
+          Copy-Item -Recurse -Force Assets dist\dungeonpy-player\
+          New-Item -ItemType File -Force dist\dungeonpy-player\player_edition | Out-Null
 
       # ── Stage external assets (Linux) ─────────────────────────────────
       - name: Stage assets (Linux)
@@ -69,24 +92,46 @@ jobs:
           if (Test-Path Data) { Copy-Item -Recurse -Force Data dist\dungeonpy\ }
 
       # ── Package ───────────────────────────────────────────────────────
-      - name: Create zip (Linux)
+      - name: Create zips (Linux)
         if: runner.os == 'Linux'
-        run: cd dist && zip -r ../${{ matrix.artifact }}.zip dungeonpy/
+        run: |
+          cd dist
+          zip -r ../${{ matrix.artifact }}.zip dungeonpy/
+          zip -r ../${{ matrix.player_artifact }}.zip dungeonpy-player/
 
-      - name: Create zip (Windows)
+      - name: Create zips (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Compress-Archive -Path dist\dungeonpy -DestinationPath ${{ matrix.artifact }}.zip
+        run: |
+          Compress-Archive -Path dist\dungeonpy -DestinationPath ${{ matrix.artifact }}.zip
+          Compress-Archive -Path dist\dungeonpy-player -DestinationPath ${{ matrix.player_artifact }}.zip
 
-      # ── Upload build artifact (always) ────────────────────────────────
+      # ── The player edition must hold no map and no save ───────────────
+      - name: Check the player edition
+        shell: bash
+        run: |
+          test -f dist/dungeonpy-player/player_edition
+          test -d dist/dungeonpy-player/Assets
+          test ! -e dist/dungeonpy-player/Maps
+          test ! -e dist/dungeonpy-player/Savegames
+          test -d dist/dungeonpy/Maps
+
+      # ── Upload build artifacts (always) ───────────────────────────────
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.player_artifact }}
+          path: ${{ matrix.player_artifact }}.zip
 
       # ── Attach to GitHub Release (tag pushes only) ────────────────────
       - name: Publish to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.artifact }}.zip
+          files: |
+            ${{ matrix.artifact }}.zip
+            ${{ matrix.player_artifact }}.zip
