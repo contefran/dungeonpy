@@ -301,6 +301,11 @@ class WSBridge:
                     False,
                     "movement not currently allowed — wait for the DM to enable you",
                 )
+            if not self.server.player_may_stand(client["name"], intent.get("pos")):
+                return False, "you can only move where your character has been able to see"
+        if action == "select":
+            if intent.get("name") not in self.server._shown_names(client["name"]):
+                return False, "players may only select a token they can see"
         if action == "aoe_add":
             if not self.server.player_aoe_locks.get(client["name"]):
                 return (
@@ -386,6 +391,16 @@ class WSBridge:
             "aoe_removed",
             "map_object_added",
             "map_object_removed",
+            # The creatures and the turn order: a player is sent the tokens
+            # their character sees, with their view (GameServer.tokens_for).
+            "combatant_added",
+            "combatant_updated",
+            "combatant_removed",
+            "token_placed",
+            "token_moved",
+            "turn_advanced",
+            "selection_changed",
+            "selection_cleared",
         }
     )
 
@@ -405,7 +420,15 @@ class WSBridge:
                     break
             portrait = event.get("portrait_source", "")
             print(f"[DungeonPy] Player '{name}' claimed identity — chosen color: {color}, portrait: {portrait}")
-            self._loop.create_task(self._broadcast(json.dumps(event)))
+            # To the DM, and to the player whose claim it is (who waits for it)
+            message = json.dumps(event)
+            self._loop.create_task(self._broadcast_dm_only(message))
+            self._loop.create_task(self._send_to_player(message, name))
+        elif action == "player_lock_changed":
+            # A permission concerns the DM and the player it is given to
+            message = json.dumps(event)
+            self._loop.create_task(self._broadcast_dm_only(message))
+            self._loop.create_task(self._send_to_player(message, event.get("name")))
         elif action == "history_applied":
             # What was undone is the DM's business; players just get the snapshot.
             self._loop.create_task(self._broadcast_dm_only(json.dumps(event)))

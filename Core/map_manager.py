@@ -1366,13 +1366,17 @@ class MapManager:
                 self._minimap_stale = True
 
         elif action == "view_updated":
-            # The objects on explored tiles come with the view: have their
-            # images ready.
+            # The tokens in sight and the objects on explored tiles come
+            # with the view: have their images ready.
             if pygame.get_init():
+                for c in self.server.combatants:
+                    if c.icon and c.icon not in self.icons:
+                        self.load_icon(c.icon)
                 for obj in self.server.map_objects:
                     icon = obj.get("icon")
                     if icon and icon not in self.object_icons:
                         self.load_object_icon(icon)
+            self._take_selections()
 
         elif action == "map_loaded":
             # Map coords are now meaningless for old fog state — full reset
@@ -1472,6 +1476,21 @@ class MapManager:
         self.offset_x = screen_w // 2 - col * self.tile_size - self.tile_size // 2
         self.offset_y = screen_h // 2 - row * self.tile_size - self.tile_size // 2
 
+    def _take_selections(self):
+        """A player's map: show the selections the DM's server sent (those on
+        tokens the character sees; ``server.player_selections``).  The DM's
+        map follows the selection events themselves."""
+        sent = self.server.player_selections
+        if not self._player_name or sent is None:
+            return
+        self.selected_token = next(
+            (c for c in self.server.combatants if c.name == sent.get("dm")), None
+        )
+        self._remote_selections = {
+            selector: (name, colour)
+            for selector, (name, colour) in sent.get("players", {}).items()
+        }
+
     def _sync_from_snapshot(self, state):
         """Rebuild local view state from a server snapshot (e.g. after load or initial connect)."""
         # The DM's snapshot holds the whole map.  A player's holds the tiles
@@ -1500,6 +1519,7 @@ class MapManager:
                     self.load_object_icon(icon)
         self.selected_token = None
         self._remote_selections.clear()
+        self._take_selections()
         # Restore fog state for player mode — union so periodic snapshots never shrink memory
         if self._player_name:
             player_explored = self.server.explored_tiles.get(self._player_name, set())

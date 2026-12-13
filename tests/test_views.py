@@ -126,7 +126,7 @@ def test_a_view_is_worked_out_once_and_kept_until_something_changes(server, monk
 
 
 def test_a_player_is_sent_a_view_only_when_theirs_changes(server):
-    assert views(do(server, "select", name="Alice")) == []
+    assert views(do(server, "highlight_tile", pos=[1, 0], owner="DM", color="gold")) == []
     assert views(do(server, "chat_message", to="Bob", text="hi")) == []
     # Alice takes a step: her view changes, Bob's does not
     moved = views(do(server, "move_token", name="Alice", pos=[4, 0]))
@@ -169,7 +169,7 @@ def test_true_sight_running_out_takes_the_view_away(server):
 def test_a_character_taken_off_the_map_is_sent_an_empty_view(server):
     gone = views(do(server, "delete_combatant", name="Alice"))
     assert ("Alice", EMPTY_PLAYER_VIEW) in [(n, v) for n, v in gone]
-    assert views(do(server, "select", name="Bob")) == []  # and only once
+    assert views(do(server, "chat_message", to="Bob", text="hi")) == []  # and only once
 
 
 def test_creatures_nobody_plays_are_not_followed(server):

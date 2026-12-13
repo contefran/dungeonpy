@@ -38,7 +38,13 @@ from Core.aoe import (
 )
 from Core.protocol import EMPTY_PLAYER_VIEW, EMPTY_VIEW, encode_view
 from Core.protocol import validate_intent, make_event, make_snapshot, make_error
-from Core.los import compute_los, compute_vision, hidden_darkness, looked_through
+from Core.los import (
+    compute_los,
+    compute_vision,
+    hidden_darkness,
+    in_range,
+    looked_through,
+)
 from Core.dice import normalize_counts, roll_dice
 
 
@@ -324,6 +330,13 @@ class GameServer:
         self._view_cache: dict[str, tuple] = {}
         # The player view last sent to each player (see _view_events()).
         self._views_sent: dict[str, dict] = {}
+        # Who has which token selected: {selector: (token name, colour)},
+        # with "" for the DM.  Kept only to tell each player of the
+        # selections on tokens they can see; not saved.
+        self.selections: dict[str, tuple] = {}
+        # On a player's mirror only: those selections as the DM's server sent
+        # them, {"dm": name | None, "players": {selector: [name, colour]}}.
+        self.player_selections: dict | None = None
         # What players' maps draw from, worked out once and kept while the
         # world they depend on (the map, the doors, the zones in effect) is
         # the same — see _world() and player_view_of():
@@ -502,7 +515,158 @@ class GameServer:
             "iron_door_states": {},
             "secret_door_states": {},
             "trap_states": {},
+            # The creatures: the player's own character and the tokens it
+            # sees, not the list (see tokens_for).  The turn order with them.
+            "combatants": self.tokens_for(player_name),
+            "active": self._active_for(player_name),
+            "active_index": -1,
+            "selections": self._selections_for(player_name),
+            # The permissions: the player's own.
+            "player_selection_locks": self._own_lock(self.player_selection_locks, player_name),
+            "player_move_locks": self._own_lock(self.player_move_locks, player_name),
+            "player_aoe_locks": self._own_lock(self.player_aoe_locks, player_name),
         }
+
+    @staticmethod
+    def _own_lock(locks: dict, player_name: str) -> dict:
+        return {player_name: locks[player_name]} if player_name in locks else {}
+
+    # Conditions of a creature that show on its token: sent with a token a
+    # player sees.  The others are the DM's to tell.
+    _VISIBLE_CONDITIONS = ("Invisible", "Dead")
+
+    def _sees_token(self, viewer, other, visible) -> bool:
+        """True if *viewer*'s player is shown *other*'s token: it stands on a
+        tile in sight (*visible*), is not Hidden, and if Invisible the viewer
+        has See-invisible, or True Sight reaching it."""
+        if not other.pos or "Hidden" in other.conditions:
+            return False
+        if not any(
+            (other.pos[0] + dc, other.pos[1] + dr) in visible
+            for dc in range(other.size)
+            for dr in range(other.size)
+        ):
+            return False
+        if "Invisible" in other.conditions:
+            if "See-invisible" in viewer.conditions:
+                return True
+            reach = viewer.true_sight_range()
+            if not reach or not viewer.pos:
+                return False
+            half = viewer.size // 2
+            origin = (viewer.pos[0] + half, viewer.pos[1] + half)
+            return any(
+                in_range(origin, (other.pos[0] + dc, other.pos[1] + dr), reach)
+                for dc in range(other.size)
+                for dr in range(other.size)
+            )
+        return True
+
+    def tokens_for(self, player_name: str) -> list:
+        """The creatures *player_name*'s program is told of, as combatant
+        dicts: the player's own character (in full, bar the DM's notes) and
+        the tokens that character sees right now, each reduced to what shows
+        on the map: name, position, size, icon, colour, and whether it is
+        Invisible (drawn faded) or Dead.  No hit points, no initiative, no
+        notes; and nothing at all of a creature out of sight, the other
+        player characters included.  Sorted by name: the order of the
+        tracker is the turn order."""
+        me = self._get(player_name)
+        if me is None:
+            return []
+        visible = self.player_view_of(me)["visible"]
+        tokens = []
+        for other in self.combatants:
+            if other is me:
+                own = other.to_dict()
+                own["notes"] = ""
+                tokens.append(own)
+            elif self._sees_token(me, other, visible):
+                tokens.append(
+                    {
+                        "name": other.name,
+                        "pos": list(other.pos),
+                        "size": other.size,
+                        "icon": other.icon,
+                        "color": other.color,
+                        "conditions": [
+                            cond for cond in self._VISIBLE_CONDITIONS if cond in other.conditions
+                        ],
+                    }
+                )
+        return sorted(tokens, key=lambda t: t["name"])
+
+    def _shown_names(self, player_name: str) -> set:
+        return {t["name"] for t in self.tokens_for(player_name)}
+
+    def _active_for(self, player_name: str):
+        """The name of the combatant whose turn it is, if *player_name* sees
+        its token; None otherwise (the turn order is not the players')."""
+        active = self.get_active()
+        if active is not None and active.name in self._shown_names(player_name):
+            return active.name
+        return None
+
+    def _selections_for(self, player_name: str) -> dict:
+        """The selections on tokens *player_name* sees:
+        ``{"dm": name | None, "players": {selector: [name, colour]}}``."""
+        shown = self._shown_names(player_name)
+        dm = self.selections.get("")
+        return {
+            "dm": dm[0] if dm and dm[0] in shown else None,
+            "players": {
+                selector: [name, colour]
+                for selector, (name, colour) in self.selections.items()
+                if selector and name in shown
+            },
+        }
+
+    def _note_selections(self, events: list):
+        """Keep ``selections`` in step with the events of an intent."""
+        for event in events:
+            action = event.get("action")
+            if action == "selection_changed":
+                self.selections[event.get("selector", "")] = (
+                    event["name"],
+                    event.get("color", "white"),
+                )
+            elif action == "selection_cleared":
+                self.selections.pop(event.get("selector", ""), None)
+            elif action == "turn_advanced":
+                self.selections.pop("", None)  # a new turn deselects the DM's token
+            elif event.get("type") == "snapshot":
+                names = {c.name for c in self.combatants}
+                self.selections = {
+                    who: sel for who, sel in self.selections.items() if sel[0] in names
+                }
+
+    def player_may_stand(self, player_name: str, pos) -> bool:
+        """True if *player_name* may move their token to *pos*: every tile of
+        its footprint is one the character has explored, is neither wall nor
+        void as the player knows it, and if a door one last seen open.  (The
+        same rule the player's own map applies; here it cannot be skipped.)"""
+        me = self._get(player_name)
+        if me is None:
+            return False
+        if not self.map_grid:
+            return True  # no map: positions mean nothing yet
+        try:
+            col0, row0 = int(pos[0]), int(pos[1])
+        except (TypeError, ValueError, IndexError):
+            return False
+        explored = self.explored_tiles.get(player_name, set())
+        known = self.known_doors.get(player_name, {})
+        rows, cols = len(self.map_grid), len(self.map_grid[0])
+        for col in range(col0, col0 + me.size):
+            for row in range(row0, row0 + me.size):
+                if not (0 <= row < rows and 0 <= col < cols) or (col, row) not in explored:
+                    return False
+                tile = self.known_tile(player_name, col, row)
+                if tile in (0, 2):
+                    return False
+                if tile in (3, 4, 5) and known.get((row, col)) != "open":
+                    return False
+        return True
 
     def known_tile(self, player_name: str, col: int, row: int) -> int:
         """The tile at (col, row) as *player_name* knows it: what it is,
@@ -1195,36 +1359,44 @@ class GameServer:
             # _refresh_explored); this is the net under it.
             events += self._update_explored(c.name, c.pos, zones)
             player_view = self.player_view_of(c)
-            mine = (self._own_aoes(c.name), self._objects_for(c.name))
+            mine = self._personal_extras(c.name)
             sent = self._views_sent.get(c.name)
             if sent is not None and sent[0] is player_view and sent[1] == mine:
                 continue
             self._views_sent[c.name] = (player_view, mine)
             if sent is not None and sent[0] == player_view and sent[1] == mine:
                 continue  # worked out again, and the same as before
-            events.append(self._view_event(c.name, player_view, *mine))
+            events.append(self._view_event(c.name, player_view, mine))
         for name in [n for n in self._views_sent if n not in followed]:
             del self._views_sent[name]
             self._view_cache.pop(name, None)
             self._player_view_cache.pop(name, None)
             events.append(
-                self._view_event(
-                    name, EMPTY_PLAYER_VIEW, self._own_aoes(name), self._objects_for(name)
-                )
+                self._view_event(name, EMPTY_PLAYER_VIEW, self._personal_extras(name))
             )
         return events
 
+    def _personal_extras(self, name: str) -> dict:
+        """What goes to a player with their view, each cut to what their
+        character knows: their own AoEs (in full: theirs to move, turn, hide,
+        remove), the map objects on explored tiles, the tokens in sight, and
+        of the turn order and the selections what concerns those tokens."""
+        return {
+            "own_aoes": self._own_aoes(name),
+            "map_objects": self._objects_for(name),
+            "tokens": self.tokens_for(name),
+            "active": self._active_for(name),
+            "selections": self._selections_for(name),
+        }
+
     @staticmethod
-    def _view_event(name: str, view: dict, own_aoes: list, map_objects: list) -> dict:
+    def _view_event(name: str, view: dict, extras: dict) -> dict:
         return {
             "type": "event",
             "action": "view_updated",
             "target": name,
             "view": encode_view(view),
-            # the player's own AoEs, in full: theirs to move, turn, hide, remove
-            "own_aoes": own_aoes,
-            # the map objects standing on tiles the character has explored
-            "map_objects": map_objects,
+            **extras,
         }
 
     def _update_explored(self, name: str, pos, zones=None) -> list[dict]:
@@ -1445,7 +1617,9 @@ class GameServer:
         """
         # Whatever the intent was, a player whose character now sees
         # something else is sent the new view.
-        return self._handle_intent(intent) + self._view_events()
+        events = self._handle_intent(intent)
+        self._note_selections(events)
+        return events + self._view_events()
 
     def _handle_intent(self, intent: dict) -> list[dict]:
         """process_intent() without the views: the intent, its undo step,

@@ -480,11 +480,14 @@ def test_player_move_allowed_when_unlocked(bridge, ws_server):
             await ws.send(
                 json.dumps({"action": "move_token", "name": "Thorin", "pos": [2, 3]})
             )
-            return await next_message(ws)
+            while True:  # their view, refreshed: it holds their token
+                msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
+                if msg.get("action") == "view_updated" and msg["tokens"][0]["pos"] == [2, 3]:
+                    return msg
 
     msg = run(_test())
-    assert msg["type"] == "event"
-    assert msg["action"] == "token_moved"
+    assert [t["name"] for t in msg["tokens"]] == ["Thorin"]
+    assert ws_server.combatants[0].pos == [2, 3]
 
 
 def test_set_player_lock_only_for_dm(bridge):
@@ -809,17 +812,19 @@ def test_undo_sends_players_the_snapshot_but_not_what_was_undone(bridge):
                 )
             )
             await dm.send(json.dumps({"action": "undo"}))
-            await dm.send(json.dumps({"action": "advance_turn"}))  # marks the end
+            # marks the end: for the DM a turn, for the player a word from the DM
+            await dm.send(json.dumps({"action": "advance_turn"}))
+            await dm.send(json.dumps({"action": "chat_message", "to": "Thorin", "text": "end"}))
 
-            async def until_turn(ws):
+            async def until(ws, action):
                 seen = []
                 while True:
                     msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=2.0))
                     seen.append(msg)
-                    if msg.get("action") == "turn_advanced":
+                    if msg.get("action") == action:
                         return seen
 
-            return await until_turn(dm), await until_turn(player)
+            return await until(dm, "turn_advanced"), await until(player, "chat_message")
 
     dm_msgs, player_msgs = run(_test())
 
@@ -831,6 +836,11 @@ def test_undo_sends_players_the_snapshot_but_not_what_was_undone(bridge):
     assert undo_snapshots(player_msgs)[0]["state"]["combatants"] == []
     assert any(m.get("action") == "history_applied" for m in dm_msgs)
     assert not any(m.get("action") == "history_applied" for m in player_msgs)
+    # nor is the player told of the Goblin, or of the turns
+    assert not any(
+        m.get("action") in ("combatant_added", "turn_advanced") for m in player_msgs
+    )
+    assert "Goblin" not in json.dumps(player_msgs)
 
 
 # ---------------------------------------------------------------------------

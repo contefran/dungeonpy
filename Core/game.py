@@ -387,8 +387,13 @@ class Game:
             else:
                 self._close_map()
 
-        elif action in ("token_placed", "token_moved"):
-            if event.get("name") == player_name and self.server.map_visible:
+        elif action in ("token_placed", "token_moved", "view_updated"):
+            # The player's token has been placed (it comes with their view):
+            # the map can open.
+            placed = any(
+                c.name == player_name and c.pos for c in self.server.combatants
+            )
+            if placed and self.server.map_visible:
                 self._open_map()
 
     # ------------------------------------------------------------------
