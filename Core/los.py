@@ -88,13 +88,20 @@ def compute_los(
     visible = set()
     r2 = radius * radius
 
-    for dc in range(-radius, radius + 1):
-        for dr in range(-radius, radius + 1):
+    # Offsets are cut to the map: a radius far larger than the map (daylight)
+    # must not cost more than the map itself.
+    def offsets(reach):
+        return (
+            range(max(-reach, -ox), min(reach, n_cols - 1 - ox) + 1),
+            range(max(-reach, -oy), min(reach, n_rows - 1 - oy) + 1),
+        )
+
+    dcs, drs = offsets(radius)
+    for dc in dcs:
+        for dr in drs:
             if dc * dc + dr * dr > r2:
                 continue
             tc, tr = ox + dc, oy + dr
-            if not (0 <= tr < n_rows and 0 <= tc < n_cols):
-                continue
             if _clear_line(ox, oy, tc, tr, is_opaque):
                 visible.add((tc, tr))
 
@@ -104,14 +111,12 @@ def compute_los(
     # A wall is revealed if any cardinal floor neighbour is already visible.
     # (Safe: only adds opaque tiles, so no see-through is possible.)
     # ------------------------------------------------------------------
-    for dc in range(-radius, radius + 1):
-        for dr in range(-radius, radius + 1):
+    for dc in dcs:
+        for dr in drs:
             if dc * dc + dr * dr > r2:
                 continue
             tc, tr = ox + dc, oy + dr
             if (tc, tr) in visible:
-                continue
-            if not (0 <= tr < n_rows and 0 <= tc < n_cols):
                 continue
             tile_type = map_grid[tr][tc]
             if tile_type not in (2, 3, 4, 5):
@@ -129,15 +134,14 @@ def compute_los(
     # ------------------------------------------------------------------
     r2_wall = (radius + WALL_BONUS) * (radius + WALL_BONUS)
 
-    for dc in range(-(radius + WALL_BONUS), (radius + WALL_BONUS) + 1):
-        for dr in range(-(radius + WALL_BONUS), (radius + WALL_BONUS) + 1):
+    wall_dcs, wall_drs = offsets(radius + WALL_BONUS)
+    for dc in wall_dcs:
+        for dr in wall_drs:
             dist2 = dc * dc + dr * dr
             if dist2 <= r2 or dist2 > r2_wall:
                 continue
             tc, tr = ox + dc, oy + dr
             if (tc, tr) in visible:
-                continue
-            if not (0 <= tr < n_rows and 0 <= tc < n_cols):
                 continue
             tile_type = map_grid[tr][tc]
             if tile_type not in (2, 3, 4, 5):
@@ -367,6 +371,25 @@ def _spill(level_of, light, is_opaque, n_cols, n_rows, unlit=frozenset()):
         frontier = {t: lvl for t, lvl in reached.items() if not is_opaque(*t)}
 
 
+def in_range(origin, tile, radius) -> bool:
+    """True if *tile* is within *radius* tiles of *origin*, measured as line
+    of sight measures a sight radius."""
+    dc, dr = tile[0] - origin[0], tile[1] - origin[1]
+    return dc * dc + dr * dr <= radius * radius
+
+
+def hidden_darkness(darkness, origin, true_sight_radius=0) -> frozenset:
+    """The Darkness tiles a viewer at *origin* cannot see through: all of
+    them, or with True Sight those beyond its range."""
+    if not darkness:
+        return frozenset()
+    if true_sight_radius <= 0:
+        return frozenset(darkness)
+    return frozenset(
+        tile for tile in darkness if not in_range(origin, tile, true_sight_radius)
+    )
+
+
 def compute_vision(
     map_grid,
     origin,
@@ -377,7 +400,7 @@ def compute_vision(
     secret_door_states=None,
     light_door_states=None,
     darkness=frozenset(),
-    true_sight=False,
+    true_sight_radius=0,
     levels=None,
     light_zones=(),
 ):
@@ -388,18 +411,24 @@ def compute_vision(
     *radius* is how far the viewer sees without the help of light.  With 0
     (a dark map, no Darkvision) only lit tiles are seen: patches of light.
 
+    *true_sight_radius* is the range of the viewer's True Sight (0 = none).
+    Within it the viewer sees in the dark as if *radius* reached that far,
+    and Darkness is not there for it.  Beyond it the ordinary rules hold.
+
     Returns ``(visible, dark_seen)``:
-      visible   — tiles in sight.  Never a Darkness tile, unless *true_sight*.
-      dark_seen — Darkness tiles the viewer is looking at: the face of a zone
-                  (shown as blackness, their content hidden).  Empty with
-                  *true_sight*.
+      visible   — tiles in sight.  Never a Darkness tile, except those within
+                  the True Sight range.
+      dark_seen — Darkness tiles the viewer is looking at and cannot see
+                  through: the face of a zone (shown as blackness, their
+                  content hidden).
 
     *darkness* is the set of tiles still under Darkness, and *light_zones*
     the Magical Light zones, both after cancelling each other (see
-    aoe.sight_zones; a Magical Light zone is a light like any other here).  Without
-    *true_sight* it blocks sight like a wall, and a viewer standing in it sees
-    nothing at all (``dark_seen`` is then just its own tile).  With or without
-    it, Darkness swallows light (see extend_with_lights).
+    aoe.sight_zones; a Magical Light zone is a light like any other here).
+    Darkness the viewer does not see through (hidden_darkness) blocks sight
+    like a wall, and a viewer standing in it sees nothing at all
+    (``dark_seen`` is then just its own tile).  For every viewer, Darkness
+    swallows light (see extend_with_lights).
 
     *levels*, if given, is a dict that receives the light level of every tile
     in *visible*: 1.0 for what the viewer sees by its own sight (daylight
@@ -412,9 +441,11 @@ def compute_vision(
     """
     origin = (origin[0], origin[1])
     darkness = darkness or frozenset()
-    blocked = frozenset() if true_sight else darkness
+    true_sight_radius = max(0, int(true_sight_radius or 0))
+    blocked = hidden_darkness(darkness, origin, true_sight_radius)
     if origin in blocked:
         return set(), {origin}
+    radius = max(radius, true_sight_radius)
     doors = (door_states, iron_door_states, secret_door_states)
     visible = compute_los(map_grid, origin, radius, *doors, blocked=blocked)
     dark_seen = visible & blocked

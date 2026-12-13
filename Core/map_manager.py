@@ -5,8 +5,7 @@ from Core.log_utils import log_msg
 from Core.aoe import AOE_COLOR_NAMES, DARKNESS, MAGICAL_LIGHT, ZONE_LABELS
 from Core.aoe import aoe_tiles as _aoe_tiles, is_active_darkness
 from Core.aoe import is_active_magical_light, sight_zones, zone_signature
-from Core.combatant import TRUE_SIGHT
-from Core.los import compute_los, compute_vision
+from Core.los import compute_los, compute_vision, hidden_darkness, in_range
 from Core.dice_mat import DiceMat, draw_toolbar_icon as _draw_dice_icon
 from Core.ruler import draw_measurement, grid_distance_feet
 import math
@@ -207,8 +206,11 @@ class MapManager:
         self._darkness_cancelled: frozenset = frozenset()
         self._light_zones: list = []
         self._darkness_all: frozenset = frozenset()
-        # Player without True Sight: tiles to paint as solid darkness — every
-        # tile of each zone the player is looking at (or standing in).
+        # Darkness tiles this player does not see through: all of them, or
+        # with True Sight those beyond its range.  Empty for the DM.
+        self._darkness_hidden: frozenset = frozenset()
+        # Tiles to paint as solid darkness on a player's map: the part the
+        # player cannot see through of each zone they are looking at.
         self._dark_shown: set = set()
         # Player without True Sight standing in Darkness: sees nothing, and
         # cannot tell how far the darkness reaches — the whole map goes black.
@@ -964,7 +966,6 @@ class MapManager:
         ox, oy = self.offset_x, self.offset_y
         is_dm = self._player_name is None
 
-        sees_darkness = self._sees_through_darkness()
         self._darkness_now()  # the cancelled tiles, for the two zones below
 
         def _paint(aoe_dict):
@@ -991,6 +992,11 @@ class MapManager:
                 tiles -= self._darkness_cancelled
                 if is_active_magical_light(aoe_dict) and not is_dm:
                     tiles &= self._current_los
+                if is_active_darkness(aoe_dict) and not is_dm:
+                    # The overlay only where this player sees through the
+                    # zone (True Sight, within its range); the rest of it is
+                    # solid blackness: _draw_darkness().
+                    tiles -= self._darkness_hidden
             for c, r in tiles:
                 screen.blit(surf, (c * ts + ox, r * ts + oy))
 
@@ -1004,8 +1010,6 @@ class MapManager:
             hidden = aoe.get("hidden", False)
             if hidden and not is_dm and aoe.get("owner") != self._player_name:
                 continue  # hidden AoEs invisible to players who don't own them
-            if is_active_darkness(aoe) and not sees_darkness:
-                continue  # shown as solid blackness instead: _draw_darkness()
             _paint(aoe)
 
         if self._dragging_aoe is not None and self._dragging_aoe_committed:
@@ -1874,18 +1878,24 @@ class MapManager:
             self._darkness_key = key
         return self._darkness_all
 
-    def _sees_through_darkness(self) -> bool:
-        """The DM always does; a player only with the True Sight condition."""
-        if self._player_name is None:
-            return True
-        me = next(
-            (c for c in self.server.combatants if c.name == self._player_name), None
+    @staticmethod
+    def _in_true_sight(viewer, other) -> bool:
+        """True if *other*'s token is within the range of *viewer*'s True
+        Sight (measured from the tile the viewer sees from)."""
+        reach = viewer.true_sight_range()
+        if not reach or not viewer.pos or not other.pos:
+            return False
+        origin = (viewer.pos[0] + viewer.size // 2, viewer.pos[1] + viewer.size // 2)
+        return any(
+            in_range(origin, (other.pos[0] + dc, other.pos[1] + dr), reach)
+            for dc in range(other.size)
+            for dr in range(other.size)
         )
-        return bool(me) and TRUE_SIGHT in me.conditions
 
     def _draw_darkness(self, screen):
-        """Paint the Darkness zones a player without True Sight is looking at
-        as solid blackness, over the fog: nothing in them can be seen.
+        """Paint the Darkness a player is looking at and cannot see through
+        as solid blackness, over the fog: nothing in it can be seen.  (What
+        True Sight sees through, within its range, gets the overlay instead.)
 
         A player standing in Darkness gets the whole map painted instead:
         from inside there is no telling where the darkness ends, nor any
@@ -1941,6 +1951,7 @@ class MapManager:
         if not self.map_data or not self._player_name:
             self._current_los = set()
             self._dark_shown = set()
+            self._darkness_hidden = frozenset()
             self._blind = False
             self._los_signature = None
             return
@@ -1955,6 +1966,8 @@ class MapManager:
         if not token:
             self._current_los = set()
             self._dark_shown = set()
+            # A player with no token on the map sees through nothing
+            self._darkness_hidden = self._darkness_now()
             self._blind = False
             self._los_signature = None
             return
@@ -1963,7 +1976,8 @@ class MapManager:
         los_origin = [token.pos[0] + s // 2, token.pos[1] + s // 2]
 
         darkness = self._darkness_now()
-        true_sight = TRUE_SIGHT in token.conditions
+        true_sight = token.true_sight_range()
+        hidden = hidden_darkness(darkness, los_origin, true_sight)
 
         # Sight only changes when one of these does; this runs every frame,
         # so everything below is skipped while they stay the same.
@@ -2005,7 +2019,7 @@ class MapManager:
                     self.server.secret_door_states,
                 ),
                 darkness=darkness,
-                true_sight=true_sight,
+                true_sight_radius=true_sight,
                 levels=levels,
                 light_zones=self._light_zones,
             )
@@ -2013,12 +2027,14 @@ class MapManager:
                 break
         self._current_los = los
         self._light_levels = levels
-        self._blind = not true_sight and tuple(los_origin) in darkness
-        # A zone the player is looking at is painted whole.
+        self._darkness_hidden = hidden
+        self._blind = tuple(los_origin) in hidden
+        # A zone the player is looking at is painted whole, except what
+        # True Sight sees through.
         self._dark_shown = set()
         for zone in self._darkness_zones:
             if zone & dark_seen:
-                self._dark_shown |= zone
+                self._dark_shown |= zone & hidden
 
         # Accumulate into local explored set (server is authoritative but this keeps
         # rendering smooth without waiting for the server round-trip)
@@ -2255,7 +2271,7 @@ class MapManager:
                     )
                     if viewer and (
                         "See-invisible" in viewer.conditions
-                        or TRUE_SIGHT in viewer.conditions
+                        or self._in_true_sight(viewer, c)
                     ):
                         show_faded = True  # player with see-invis: show faded
                     else:

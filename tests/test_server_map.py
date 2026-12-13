@@ -489,7 +489,7 @@ def _set_sight(server, name, radius):
 def test_sight_radius_for_follows_default(server):
     add(server, "Alice", 10, is_pc=True)
     alice = server.combatants[0]
-    assert server.sight_radius_for(alice) == 10
+    assert server.sight_radius_for(alice) == 12  # the usual Darkvision, 60 ft
     server.process_intent({"action": "set_visibility_radius", "radius": 6})
     assert server.sight_radius_for(alice) == 6
 
@@ -509,7 +509,7 @@ def test_sight_radius_back_to_default(server):
     _set_sight(server, "Alice", 4)
     _set_sight(server, "Alice", None)
     assert server.combatants[0].sight_radius is None
-    assert server.sight_radius_for(server.combatants[0]) == 10
+    assert server.sight_radius_for(server.combatants[0]) == 12
 
 
 def test_sight_radius_update_is_clamped(server):
@@ -525,15 +525,19 @@ def test_explored_tiles_use_own_sight_radius(server, tmp_path):
     map_file.write_text(("1" * 21 + "\n") * 3)
     add(server, "Near", 10, is_pc=True)
     add(server, "Far", 9, is_pc=True)
+    # Both see by Darkvision on the (dark) map: the radius is its range
+    for name in ("Near", "Far"):
+        server.process_intent(
+            {"action": "update_combatant", "name": name, "fields": {"darkvision": True}}
+        )
     _set_sight(server, "Near", 2)
     server.process_intent({"action": "load_map", "path": str(map_file)})
-    server.map_lit = True  # daylight: the sight radius applies
     server.process_intent({"action": "place_token", "name": "Near", "pos": [0, 1]})
     server.process_intent({"action": "place_token", "name": "Far", "pos": [0, 1]})
     near = max(c for c, _ in server.explored_tiles["Near"])
     far = max(c for c, _ in server.explored_tiles["Far"])
     assert near == 2
-    assert far == 10
+    assert far == 12  # the default range
 
 
 def test_save_load_preserves_sight_radius(server, tmp_path):

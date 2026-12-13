@@ -101,14 +101,18 @@ def test_dice_roll_reaches_in_process_subscribers():
 
 @pytest.fixture
 def bridge():
-    b = WSBridge(GameServer(), host="localhost", port=0)
+    # A DM password, so the test can watch from a DM connection over the network.
+    b = WSBridge(GameServer(), host="localhost", port=0, dm_password="dm-secret")
     b.start()
     yield b
     b.stop()
 
 
 async def _hello(ws, role, name):
-    await ws.send(json.dumps({"type": "hello", "role": role, "name": name}))
+    hello = {"type": "hello", "role": role, "name": name}
+    if role == "dm":
+        hello["password"] = "dm-secret"
+    await ws.send(json.dumps(hello))
     ack = json.loads(await ws.recv())
     await ws.recv()  # initial snapshot
     return ack

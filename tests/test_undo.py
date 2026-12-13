@@ -35,6 +35,9 @@ def do(server, action, **fields):
 
 
 def add(server, name, initiative=10, **fields):
+    # Everyone here has Darkvision: the fog tests rely on a limited sight
+    # range, which is what Darkvision gives on a (dark) map.
+    fields.setdefault("darkvision", True)
     do(
         server,
         "add_combatant",
@@ -47,12 +50,12 @@ def get(server, name):
 
 
 def load_map(server, tmp_path, text):
-    """Load a map and light it: the fog tests here rely on the sight radius
-    (a map is dark by default, and then only lit tiles are seen)."""
+    """Load a map.  It stays dark, as a new map is; the characters see by
+    Darkvision (see add()), 10 tiles unless a test says otherwise."""
     map_file = tmp_path / "map.txt"
     map_file.write_text(text)
     do(server, "load_map", path=str(map_file))
-    server.map_lit = True
+    server.visibility_radius = 10
 
 
 def column_set(server, name):
@@ -448,8 +451,10 @@ def test_player_map_drops_a_stale_open_door_before_it_leaks_tiles():
     # The player last saw the door at column 4 open; an undo closed it again,
     # which leaves the server with no state for it at all.
     mirror = GameServer(snapshot_interval=0)
-    mirror.map_lit = True
-    mirror.combatants.append(Combatant("Alice", 10, pos=[1, 1], is_pc=True))
+    mirror.visibility_radius = 10
+    mirror.combatants.append(
+        Combatant("Alice", 10, pos=[1, 1], is_pc=True, darkvision=True)
+    )
     grid = [[int(ch) for ch in line] for line in DOOR_HALL.split()]
     mm = MapManager(mirror, "", map_data=grid)
     mm._player_name = "Alice"

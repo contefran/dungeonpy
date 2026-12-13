@@ -20,10 +20,12 @@ import re
 import time
 from Core.combatant import (
     Combatant,
+    DAYLIGHT_SIGHT_RADIUS,
+    DEFAULT_SIGHT_RADIUS,
     SIGHT_RADIUS_MAX,
     SIGHT_RADIUS_MIN,
-    TRUE_SIGHT,
     normalize_sight_radius,
+    normalize_true_sight_radius,
     normalize_temp_hp,
 )
 from Core.aoe import sight_zones, zone_signature
@@ -192,11 +194,11 @@ class GameServer:
         map_grid: 2-D tile grid loaded from the active ``.txt`` map file.
         map_path: Absolute path to the loaded map file.
         map_visible: Whether the map window is currently shown to players.
-        map_lit: False (the default) = a dark map: only what a light falls on
-            is seen.  True = the map is lit (daylight): characters see
-            everything within their sight radius.
-        visibility_radius: Default player LOS radius in tiles (DM-configurable,
-            default 10).  A combatant with its own ``sight_radius`` overrides it.
+        map_lit: False (the default) = a dark map: a character sees what a
+            light falls on, and with Darkvision whatever is within its range.
+            True = the map is lit (daylight): characters see everything in line.
+        visibility_radius: Default Darkvision range in tiles (DM-configurable,
+            default 12).  A combatant with its own ``sight_radius`` overrides it.
         explored_tiles: ``{player_name: {(col, row), ...}}`` — permanently revealed tiles.
     """
 
@@ -252,7 +254,8 @@ class GameServer:
         self.map_path: str | None = None  # absolute path to the loaded .txt map file
         self.map_visible: bool = False  # whether the map window is shown to everyone
         self.map_lit: bool = False  # dark unless the DM lights it (daylight)
-        self.visibility_radius: int = 10  # default LOS radius in tiles (DM-configurable)
+        # Default Darkvision range in tiles (DM-configurable)
+        self.visibility_radius: int = DEFAULT_SIGHT_RADIUS
         self.explored_tiles: dict[str, set] = {}  # {player_name: {(col,row), ...}}
         self._subscribers: list = []
         self._seq: int = 0
@@ -467,7 +470,7 @@ class GameServer:
         self.turn = data.get("turn", 1)
         self.map_path = data.get("map_path")
         self.map_visible = False  # always start hidden on session resume
-        self.visibility_radius = data.get("visibility_radius", 10)
+        self.visibility_radius = data.get("visibility_radius", DEFAULT_SIGHT_RADIUS)
         self.map_lit = bool(data.get("map_lit", False))
         # Doors and traps: as saved.  A save from before they were stored has
         # none, which reads as every door shut and every trap unrevealed.
@@ -521,18 +524,25 @@ class GameServer:
     # ------------------------------------------------------------------
 
     def sight_radius_for(self, combatant) -> int:
-        """Return the LOS radius for *combatant*: its own, or the default if it has none."""
+        """Return *combatant*'s Darkvision range: its own, or the default if it
+        has none.  Whether it has Darkvision at all is ``combatant.darkvision``."""
         own = getattr(combatant, "sight_radius", None)
         return self.visibility_radius if own is None else own
 
     def unaided_sight_for(self, combatant) -> int:
         """How far *combatant* sees without the help of light, on this map.
 
-        On a lit map that is its sight radius.  On a dark map it is nothing:
-        only what a light falls on is seen.  Use this, not sight_radius_for(),
-        to compute what a character sees.
+        On a lit map that is as far as the map goes (daylight; no character's
+        normal sight is limited).  On a dark map it is its Darkvision range if
+        it has Darkvision, and nothing otherwise: then only what a light falls
+        on is seen.  Use this, not sight_radius_for(), to compute what a
+        character sees.
         """
-        return self.sight_radius_for(combatant) if self.map_lit else 0
+        if self.map_lit:
+            return DAYLIGHT_SIGHT_RADIUS
+        if getattr(combatant, "darkvision", False):
+            return self.sight_radius_for(combatant)
+        return 0
 
     def _sight_zones(self) -> dict:
         """The Darkness and Magical Light in effect (see aoe.sight_zones)."""
@@ -568,7 +578,7 @@ class GameServer:
             self.iron_door_states,
             self.secret_door_states,
             darkness=zones["darkness"],
-            true_sight=bool(c) and TRUE_SIGHT in c.conditions,
+            true_sight_radius=c.true_sight_range() if c else 0,
             light_zones=zones["light_zones"],
         )
         already = self.explored_tiles.get(name, set())
@@ -654,10 +664,13 @@ class GameServer:
             return
         action = intent.get("action")
         key = None
-        if action == "update_combatant" and set(intent.get("fields", {})) == {
-            "sight_radius"
-        }:
-            key = ("sight_radius", intent.get("name"))
+        # A range slider being dragged sends a stream of these: one step.
+        fields = set(intent.get("fields", {}))
+        if action == "update_combatant" and fields in (
+            {"sight_radius"},
+            {"true_sight_radius"},
+        ):
+            key = (next(iter(fields)), intent.get("name"))
         now = self._clock()
         self._redo_stack.clear()
 
@@ -943,6 +956,10 @@ class GameServer:
                         value = normalize_sight_radius(value)
                     elif key == "temp_hp":
                         value = normalize_temp_hp(value)
+                    elif key == "darkvision":
+                        value = bool(value)
+                    elif key == "true_sight_radius":
+                        value = normalize_true_sight_radius(value)
                     if hasattr(c, key):
                         setattr(c, key, value)
                 if "Dead" in c.conditions:

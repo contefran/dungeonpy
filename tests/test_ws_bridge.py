@@ -1,7 +1,8 @@
 """
 Tests for WSBridge: WebSocket server wrapping GameServer.
 
-Each test receives a live bridge via the `bridge` fixture (no password, no TLS),
+Each test receives a live bridge via the `bridge` fixture (no session password,
+no TLS; a DM password, so the tests can drive it as a DM over the network),
 which starts on an ephemeral port and tears down automatically after each test.
 No mocks — this tests the actual asyncio + websockets plumbing.
 
@@ -23,14 +24,27 @@ from Core.ws_bridge import WSBridge
 # ---------------------------------------------------------------------------
 
 
+DM_PASSWORD = "dm-secret"  # what a DM connecting over the network must give
+
+
 @pytest.fixture
 def ws_server():
     return GameServer()
 
 
 @pytest.fixture
+def bridge_as_shipped(ws_server):
+    """The bridge as the application starts it: a session password for the
+    players, and no DM password."""
+    b = WSBridge(ws_server, host="localhost", port=0, password="secret")
+    b.start()
+    yield b
+    b.stop()
+
+
+@pytest.fixture
 def bridge(ws_server):
-    b = WSBridge(ws_server, host="localhost", port=0)
+    b = WSBridge(ws_server, host="localhost", port=0, dm_password=DM_PASSWORD)
     b.start()
     yield b
     b.stop()
@@ -38,8 +52,11 @@ def bridge(ws_server):
 
 @pytest.fixture
 def bridge_pw(ws_server):
-    """Bridge with a session password set."""
-    b = WSBridge(ws_server, host="localhost", port=0, password="secret")
+    """Bridge with a session password set (and the DM password)."""
+    b = WSBridge(
+        ws_server, host="localhost", port=0, password="secret",
+        dm_password=DM_PASSWORD,
+    )
     b.start()
     yield b
     b.stop()
@@ -55,7 +72,11 @@ def run(coro):
 
 async def dm_hello(ws):
     """Send DM hello and return the hello_ack + initial snapshot."""
-    await ws.send(json.dumps({"type": "hello", "role": "dm", "name": "DM"}))
+    await ws.send(
+        json.dumps(
+            {"type": "hello", "role": "dm", "name": "DM", "password": DM_PASSWORD}
+        )
+    )
     ack = json.loads(await ws.recv())
     snapshot = json.loads(await ws.recv())
     return ack, snapshot
@@ -74,7 +95,7 @@ async def player_hello(ws, name="Alice"):
 # ---------------------------------------------------------------------------
 
 
-def test_dm_hello_accepted_no_password(bridge):
+def test_dm_hello_accepted_with_the_dm_password(bridge):
     async def _test():
         async with websockets.connect(ws_url(bridge)) as ws:
             ack, snap = await dm_hello(ws)
@@ -103,7 +124,7 @@ def test_dm_hello_correct_password(bridge_pw):
         async with websockets.connect(ws_url(bridge_pw)) as ws:
             await ws.send(
                 json.dumps(
-                    {"type": "hello", "role": "dm", "name": "DM", "password": "secret"}
+                    {"type": "hello", "role": "dm", "name": "DM", "password": DM_PASSWORD}
                 )
             )
             ack = json.loads(await ws.recv())
@@ -127,6 +148,70 @@ def test_dm_hello_wrong_password_rejected(bridge_pw):
     ack = run(_test())
     assert ack["ok"] is False
     assert "password" in ack["reason"]
+
+
+# --- A DM over the network ------------------------------------------------
+# The players know the session password, so it must not open the DM role.
+
+
+@pytest.mark.parametrize("password", [None, "secret", "", DM_PASSWORD])
+def test_no_dm_over_the_network_on_the_bridge_as_shipped(bridge_as_shipped, password):
+    ack, extra = run(
+        _hello(bridge_as_shipped, role="dm", name="DM", password=password)
+    )
+    assert ack["ok"] is False
+    assert "disabled" in ack["reason"]
+    assert extra == []  # no snapshot
+
+
+def test_no_dm_over_the_network_on_an_open_session_either(ws_server):
+    b = WSBridge(ws_server, host="localhost", port=0)  # no passwords at all
+    b.start()
+    try:
+        ack, extra = run(_hello(b, role="dm", name="DM"))
+        player_ack, _ = run(_hello(b, role="player", name="Alice"))
+    finally:
+        b.stop()
+    assert ack["ok"] is False and extra == []
+    assert player_ack["ok"] is True  # players still walk in
+
+
+@pytest.mark.parametrize("password", [None, "secret", "wrong"])
+def test_the_session_password_does_not_open_the_dm_role(bridge_pw, password):
+    ack, extra = run(_hello(bridge_pw, role="dm", name="DM", password=password))
+    assert ack["ok"] is False
+    assert "password" in ack["reason"]
+    assert extra == []
+
+
+def test_the_dm_password_does_not_let_a_player_in(bridge_pw):
+    ack, _ = run(_hello(bridge_pw, role="player", name="Alice", password=DM_PASSWORD))
+    assert ack["ok"] is False
+
+
+def test_the_dm_password_must_differ_from_the_session_password(ws_server):
+    with pytest.raises(ValueError):
+        WSBridge(ws_server, host="localhost", port=0, password="same", dm_password="same")
+
+
+def test_a_refused_dm_cannot_send_intents(bridge_as_shipped, ws_server):
+    async def _test():
+        async with websockets.connect(ws_url(bridge_as_shipped)) as ws:
+            await ws.send(
+                json.dumps(
+                    {"type": "hello", "role": "dm", "name": "DM", "password": "secret"}
+                )
+            )
+            await ws.recv()  # the refusal
+            try:
+                await ws.send(json.dumps({"action": "advance_turn"}))
+                await asyncio.wait_for(ws.recv(), 0.5)
+            except (asyncio.TimeoutError, websockets.exceptions.ConnectionClosed):
+                pass
+
+    turn = ws_server.turn
+    run(_test())
+    assert ws_server.turn == turn
 
 
 async def _hello(bridge, **fields):

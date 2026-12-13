@@ -8,12 +8,22 @@ a single mutation is visible to both components immediately.
 """
 
 
-# Condition that lets a combatant see through magical Darkness and see
-# Invisible (not Hidden) creatures.
+# Condition that lets a combatant see in the dark, through magical Darkness,
+# and see Invisible (not Hidden) creatures, all within its True Sight range.
 TRUE_SIGHT = "True Sight"
+DEFAULT_TRUE_SIGHT_RADIUS = 24  # 120 ft, the True Seeing spell
 
+# A character's "sight radius" is its Darkvision range: how far it sees on a
+# dark map without the help of light, if it has Darkvision at all.  The names
+# (sight_radius, visibility_radius) are older than that meaning and are kept,
+# because save files use them.
 SIGHT_RADIUS_MIN = 1
 SIGHT_RADIUS_MAX = 30
+DEFAULT_SIGHT_RADIUS = 12  # the usual Darkvision: 60 ft
+
+# How far everybody sees on a lit map (daylight).  There is no rule limiting
+# normal sight, so this is simply larger than any map.
+DAYLIGHT_SIGHT_RADIUS = 100
 
 
 def normalize_sight_radius(value) -> int | None:
@@ -24,6 +34,16 @@ def normalize_sight_radius(value) -> int | None:
         return max(SIGHT_RADIUS_MIN, min(int(value), SIGHT_RADIUS_MAX))
     except (TypeError, ValueError):
         return None
+
+
+def normalize_true_sight_radius(value) -> int:
+    """Clamp a True Sight range to the allowed one; junk means the standard range."""
+    if value is None or isinstance(value, bool):
+        return DEFAULT_TRUE_SIGHT_RADIUS
+    try:
+        return max(SIGHT_RADIUS_MIN, min(int(value), SIGHT_RADIUS_MAX))
+    except (TypeError, ValueError):
+        return DEFAULT_TRUE_SIGHT_RADIUS
 
 
 def _migrate_timers(raw: dict) -> dict:
@@ -58,8 +78,12 @@ class Combatant:
         notes: Freeform DM notes shown in the tracker detail pane.
         is_pc: True for player characters — PCs persist across map loads.
         size: Token footprint in tiles on one side (1 = normal, 2 = large, 3 = huge).
-        sight_radius: Own LOS radius in tiles, or None to follow the server's
-            default (``GameServer.visibility_radius``).
+        sight_radius: Own Darkvision range in tiles, or None to follow the
+            server's default (``GameServer.visibility_radius``).  It counts
+            only on a dark map, and only if ``darkvision`` is set.
+        darkvision: True if the character sees in the dark, up to that range.
+        true_sight_radius: Range in tiles of its True Sight.  It counts only
+            while it has the True Sight condition (see ``true_sight_range()``).
     """
 
     def __init__(
@@ -79,6 +103,8 @@ class Combatant:
         portrait_source=None,
         sight_radius=None,
         temp_hp=0,
+        darkvision=False,
+        true_sight_radius=None,
     ):
         self.name = name
         self.initiative = initiative
@@ -97,6 +123,8 @@ class Combatant:
         self.color = color                    # hex string e.g. "#4488FF", None until claimed
         self.portrait_source = portrait_source  # source portrait filename used to build icon
         self.sight_radius = normalize_sight_radius(sight_radius)  # None → server default
+        self.darkvision = bool(darkvision)
+        self.true_sight_radius = normalize_true_sight_radius(true_sight_radius)
 
     def to_dict(self) -> dict:
         """Serialise to a JSON-compatible dict (used for save files and wire protocol)."""
@@ -116,6 +144,8 @@ class Combatant:
             "color": self.color,
             "portrait_source": self.portrait_source,
             "sight_radius": self.sight_radius,
+            "darkvision": self.darkvision,
+            "true_sight_radius": self.true_sight_radius,
         }
 
     @classmethod
@@ -137,7 +167,14 @@ class Combatant:
             portrait_source=data.get("portrait_source"),
             sight_radius=data.get("sight_radius"),
             temp_hp=data.get("temp_hp", 0),
+            darkvision=data.get("darkvision", False),
+            true_sight_radius=data.get("true_sight_radius"),
         )
+
+    def true_sight_range(self) -> int:
+        """How far this combatant's True Sight reaches right now: its range
+        while it has the condition, 0 otherwise."""
+        return self.true_sight_radius if TRUE_SIGHT in self.conditions else 0
 
     def is_down(self) -> bool:
         """Return True if the combatant is at 0 HP or has the Unconscious condition."""

@@ -52,17 +52,18 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 - Token placement, drag-and-drop movement, and zoom (20–120 px per tile)
 - Right-click pan, minimap, and per-tile fog of war
 - Map objects: place furniture and decorations with configurable width × height in tiles
-- Lighting system: place light sources with configurable radius, color, and intensity; light is blocked by walls and travels in straight lines (LOS-aware). A lit area can be seen from beyond a character's sight radius, but only along a clear line: light never shows what is behind a wall
+- Lighting system: place light sources with configurable radius, color, and intensity; light is blocked by walls and travels in straight lines (LOS-aware). A lit area is seen from any distance, but only along a clear line: light never shows what is behind a wall
 - **Area of Effect overlays**: place sphere, cone, or line AoEs with configurable size and color; AoE spread is blocked by walls and closed doors (LOS-aware); players can place their own AoEs when permitted by the DM
 - **Ruler**: measure a distance in feet between two tiles (5 ft per tile, diagonals counted 5-10-5); dragging a token shows how far it moves
 - **Dice mat**: the DM and the players throw d4 to d100 from the map window. The server rolls. A throw is seen by whoever threw it and by the DM, not by the other players
 
 ### Visibility System
 - **Fog of war**: players only see tiles within their token's line of sight
-- **Dark and lit maps**: a map is dark unless the DM marks it as lit (daylight). On a dark map characters see only what a light falls on — patches of light in a black room — and creatures standing in the dark stay hidden
-- **Sight radius**: on a lit map, the DM sets a default sight radius for everyone, and can give any character its own (e.g. a short-sighted scout). On a dark map it plays no part: characters see by light alone
-- **Invisible** condition: the token is hidden from players unless they have the *See Invisible* or *True Sight* condition
-- **Darkness**: a zone of magical darkness the DM can place. Characters cannot see into it, through it, or out of it, and it swallows light. The **True Sight** condition sees through it
+- **Dark and lit maps**: a map is dark unless the DM marks it as lit (daylight). On a dark map characters see only what a light falls on — patches of light in a black room — and creatures standing in the dark stay hidden. On a lit map everyone sees everything in line of sight, with no limit of distance
+- **Darkvision**: the DM can give any character Darkvision. On a dark map that character sees everything in line of sight within its range, lit or not, creatures included. The range is 12 tiles (60 ft) unless the DM changes it, for everyone or for one character. Magical Darkness stops it
+- **Invisible** condition: the token is hidden from players unless they have the *See Invisible* condition, or *True Sight* and the creature is within its range
+- **Darkness**: a zone of magical darkness the DM can place. Characters cannot see into it, through it, or out of it, and it swallows light. The **True Sight** condition sees through it, within its range
+- **True Sight**: a condition with a range, 24 tiles (120 ft) unless the DM changes it for that character. Within the range the character sees in the dark, through magical Darkness, and Invisible creatures; beyond it, the ordinary rules apply. As a condition it can be given a duration
 - **Magical Light**: a zone of light the DM can place, which Darkness cannot stop. Where the two overlap they cancel each other
 - **Hidden** condition: the token is invisible to all players, regardless of conditions
 
@@ -341,8 +342,10 @@ After **loading a saved session** the map starts hidden: click **Show Map** to o
 | Give temporary hit points | Select row → type the amount in **Temp** → **Apply Stats**. Shown in the table as `12 (+5)`. Damage takes them first; healing never restores them. Clear the field to remove them |
 | Apply a condition | Select row → tick the condition checkbox. A dialog asks for a duration in rounds (leave it blank for a permanent condition). It applies immediately; untick to remove |
 | Change the initiative order | Select row → **Move Up** / **Move Down** |
-| Set the sight radius for everyone | **Default sight radius** slider (below the map buttons). Sight radii count on lit maps only |
-| Give a character its own sight radius | Select row → untick **Default** next to **Sight radius** → move the slider (applies immediately; tick **Default** to go back) |
+| Give a character Darkvision | Select row → tick **Darkvision** (applies immediately). On a dark map the character then sees everything in line within its range, lit or not |
+| Set the Darkvision range for everyone | **Default Darkvision range** slider (below the map buttons): 12 tiles, i.e. 60 ft, unless you move it |
+| Give a character True Sight | Select row → tick the **True Sight** condition (with a duration, or blank for permanent). The **True Sight range** slider below the conditions then comes to life: 24 tiles unless you move it (applies immediately). Within that range the character sees in the dark, through magical Darkness, and Invisible creatures |
+| Give a character its own Darkvision range | Select row → with **Darkvision** ticked, untick **Default** next to the slider → move the slider (applies immediately; tick **Default** to go back) |
 | Advance the turn | **Next Char** — moves the active marker down the initiative order |
 | Go back | **Prev Char** |
 | Undo a mistake | **Undo** (or Ctrl+Z in the map window) — takes back the last change, yours or a player's: damage, edits, turns, token moves, doors, objects, lights, AoEs. Players' fog goes back with it. Up to 50 steps |
@@ -379,14 +382,14 @@ Conditions with a duration (e.g. Invisible for 2 rounds) expire automatically at
 | Place an object | **OBJ+** → pick an image and its size → click a tile |
 | Remove an object | **OBJ-** → click the object |
 | Add an AoE | **AOE** → pick shape, size, color → click to place (sphere: one click; cone/line: click anchor then click direction) |
-| Cast Darkness | **AOE** → pick **Darkness (blocks sight)** at the end of the color list → place it, then click its **eye** button: it takes effect only once shown to the players. Give a character the **True Sight** condition in the tracker to let it see through |
+| Cast Darkness | **AOE** → pick **Darkness (blocks sight)** at the end of the color list → place it, then click its **eye** button: it takes effect only once shown to the players. Give a character the **True Sight** condition in the tracker to let it see through, as far as its True Sight range |
 | Cast Magical Light | **AOE** → pick **Magical Light (cancels Darkness)** → place it, then click its **eye** button. It lights its area like a light source. Where it overlaps Darkness the two cancel: those tiles are neither dark nor lit by it, and the rest of the Darkness stays |
 | Move an AoE | Drag the **×** handle at the anchor |
 | Turn a cone or a line | Drag the **↺** handle at its tip |
 | Remove an AoE | Click the **×** handle at the anchor |
 | Toggle AoE visibility for players | Click the **eye** button beside the AoE handle. Your AoEs start hidden from the players |
 | Show/hide map | Tracker → **Show Map** / **Hide Map** |
-| Light the map (daylight) | Tracker → tick **Lit** (next to Show Map). Maps are dark by default: characters see only tiles within a light's radius, so place lights where the players should see. Ticked is daylight: characters see everything within their sight radius |
+| Light the map (daylight) | Tracker → tick **Lit** (next to Show Map). Maps are dark by default: characters see only tiles within a light's radius (and, with Darkvision, within its range), so place lights where the players should see. Ticked is daylight: characters see everything in line of sight, however far |
 | Point all players at a spot | **POINT** → click a tile: every player's view centers there |
 | Throw dice | **DICE** → choose how many of each die → **Roll**. You also see every player's throws here; the label turns gold when one arrives while the mat is closed |
 | Undo / Redo | Ctrl+Z / Ctrl+Y |
@@ -415,7 +418,7 @@ When you launch DungeonPy and select **Player**, a dialog asks for your characte
 
 Your map opens once the DM has placed your token and the map is shown; until then only the chat window is open.
 
-You see only the tiles your character can currently see. Tiles you have seen before remain as an almost black memory, and tiles you have never seen are black. On a dark map you see only what a light falls on; the rest of the room stays dark even right next to you. Creatures with the **Invisible** condition are hidden unless your character has **See Invisible** or **True Sight**; creatures with the **Hidden** condition are never visible on your map. A zone of magical **Darkness** shows as solid blackness: you cannot see into it or past it. Standing inside one, your whole map goes black — only the grid, tile highlights and your own token remain — until you step out. The **True Sight** condition sees through it.
+You see only the tiles your character can currently see. Tiles you have seen before remain as an almost black memory, and tiles you have never seen are black. On a dark map you see only what a light falls on; the rest of the room stays dark even right next to you — unless your character has **Darkvision**, which shows everything in line within its range, lit or not. Creatures with the **Invisible** condition are hidden unless your character has **See Invisible**, or **True Sight** and they are within its range; creatures with the **Hidden** condition are never visible on your map. A zone of magical **Darkness** shows as solid blackness: you cannot see into it or past it. Standing inside one, your whole map goes black — only the grid, tile highlights and your own token remain — until you step out. The **True Sight** condition sees through it, and in the dark, as far as its range goes: Darkness beyond that range is as solid as for anyone else.
 
 ---
 
@@ -444,7 +447,7 @@ Players connecting to a trusted certificate do not need `--insecure`.
 The DM is prompted for a session password on every startup. If set:
 - Players must enter the correct password in the connection dialog (or pass `--password`) to join.
 - A missing or wrong password is rejected at the handshake level — the connection is closed before any game state is transmitted, and the player is told the password was wrong.
-- There is one password for the session. It is the same one a remote DM connection would use, so give it only to people you would trust with the game.
+- The password lets someone in as a player and nothing more. DM powers are not available over the network at all: the tracker and the DM's map work inside the server program itself.
 
 Leaving the password blank disables authentication entirely, which is suitable for a closed group on a trusted LAN but not recommended for internet sessions.
 
@@ -498,7 +501,7 @@ Session files are JSON and live in `Savegames/`:
   "initiative": [
     { "name": "Aeriael", "initiative": 18, "hp": 30, "conditions": [], "pos": [3, 5],
       "icon": "Aeriael.png", "color": "#228822", "portrait_source": "Elf_09.png", "is_pc": true,
-      "sight_radius": null }
+      "darkvision": true, "sight_radius": null, "true_sight_radius": 24 }
   ],
   "active_index": 0,
   "turn": 1,
@@ -517,7 +520,7 @@ Session files are JSON and live in `Savegames/`:
     { "id": 1, "shape": "sphere", "anchor": [6, 4], "size": 3,
       "angle": 0.0, "aperture": 53.0, "color": "red", "owner": null, "hidden": false }
   ],
-  "visibility_radius": 10,
+  "visibility_radius": 12,
   "map_lit": false,
   "explored_tiles": { "Aeriael": [[3, 5], [4, 5]] }
 }
@@ -527,7 +530,7 @@ Session files are JSON and live in `Savegames/`:
 
 Doors and traps are saved as `"row,column": "open"` or `"closed"`, one table per kind (wooden, iron, secret doors; for a trap, open means revealed), so a session resumes with its doors as they were left. A save made before this was stored loads with every door shut. `explored_tiles` is each character's fog-of-war memory. The map always starts hidden after a load, so the DM can set up before showing it.
 
-`visibility_radius` is the default sight radius in tiles. A combatant's `sight_radius` overrides it for that character; `null` (or absent, as in older saves) means "use the default".
+`true_sight_radius` is the range of the True Sight condition for that character (absent means 24); it counts only while the character has the condition. `darkvision` says whether a character sees in the dark (absent, as in older saves, means no). `visibility_radius` is the default Darkvision range in tiles. A combatant's `sight_radius` overrides it for that character; `null` (or absent) means "use the default". The two key names are older than Darkvision: they used to hold a general sight radius, and are kept so that existing saves still load.
 
 ---
 

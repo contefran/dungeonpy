@@ -18,7 +18,7 @@ from typing import Callable
 
 import websockets
 
-from Core.combatant import Combatant
+from Core.combatant import DEFAULT_SIGHT_RADIUS, Combatant
 
 
 class PlayerClient:
@@ -194,7 +194,9 @@ class PlayerClient:
         self.server.light_sources = list(state.get("light_sources", []))
         self.server.aoe_areas = list(state.get("aoe_areas", []))
         self.server.player_aoe_locks = dict(state.get("player_aoe_locks", {}))
-        self.server.visibility_radius = state.get("visibility_radius", 10)
+        self.server.visibility_radius = state.get(
+            "visibility_radius", DEFAULT_SIGHT_RADIUS
+        )
         self.server.explored_tiles = {
             self.name: {tuple(t) for t in state.get("explored_tiles", [])}
         }
@@ -333,7 +335,7 @@ class PlayerClient:
             self.server.explored_tiles.setdefault(self.name, set()).update(new_tiles)
 
         elif action == "visibility_radius_changed":
-            self.server.visibility_radius = event.get("radius", 10)
+            self.server.visibility_radius = event.get("radius", DEFAULT_SIGHT_RADIUS)
 
         # selection_changed, selection_cleared, map_loaded, player_connected,
         # player_disconnected, error — no mirror state change needed;
