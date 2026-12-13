@@ -160,6 +160,31 @@ def _states_from_json(data) -> dict:
     return states
 
 
+# How many messages of one player's conversation with the DM are kept.
+CHAT_LOG_LIMIT = 500
+
+
+def _chat_log_from_json(data) -> dict:
+    """The chat log of a save file: ``{player: [{"from", "text"}, ...]}``.
+    Anything that does not have that shape is left out."""
+    log = {}
+    if not isinstance(data, dict):
+        return log
+    for player, messages in data.items():
+        if not isinstance(player, str) or not isinstance(messages, list):
+            continue
+        kept = [
+            {"from": m["from"], "text": m["text"]}
+            for m in messages
+            if isinstance(m, dict)
+            and isinstance(m.get("from"), str)
+            and isinstance(m.get("text"), str)
+        ]
+        if kept:
+            log[player] = kept[-CHAT_LOG_LIMIT:]
+    return log
+
+
 def _load_map_grid(filepath: str) -> list:
     """Parse a dungeon .txt file into a 2D list of ints."""
 
@@ -266,6 +291,11 @@ class GameServer:
         # Default Darkvision range in tiles (DM-configurable)
         self.visibility_radius: int = DEFAULT_SIGHT_RADIUS
         self.explored_tiles: dict[str, set] = {}  # {player_name: {(col,row), ...}}
+        # The chat, one conversation per player with the DM:
+        # {player_name: [{"from": "DM" or the player, "text": ...}, ...]}.
+        # Kept here and saved, so a player gets it back on connecting from
+        # anywhere.  A conversation is only ever sent to its own player.
+        self.chat_log: dict[str, list[dict]] = {}
         self._subscribers: list = []
         self._seq: int = 0
         self._snapshot_interval: int = snapshot_interval
@@ -368,7 +398,8 @@ class GameServer:
         """
         Return a raw snapshot dict (no seq stamp — stamping is done in submit()).
 
-        If *player_name* is given, explored_tiles contains only that player's data.
+        If *player_name* is given, explored_tiles contains only that player's
+        data, and ``chat_log`` holds that player's conversation with the DM.
         Secret doors are sent as tile-5 to all clients; fog-of-war is enforced
         client-side via _player_secret_door_states.
         """
@@ -398,6 +429,10 @@ class GameServer:
             if player_name
             else {},
         }
+        if player_name:
+            # A player's own conversation with the DM.  A snapshot made for
+            # nobody in particular is sent to everyone, so it carries no chat.
+            state["chat_log"] = list(self.chat_log.get(player_name, []))
         return {"type": "snapshot", "seq": self._seq, "state": state}
 
     # ------------------------------------------------------------------
@@ -495,6 +530,7 @@ class GameServer:
             name: {tuple(t) for t in tiles}
             for name, tiles in data.get("explored_tiles", {}).items()
         }
+        self.chat_log = _chat_log_from_json(data.get("chat_log"))
         if self.map_path and os.path.isfile(self.map_path):
             self.map_grid = _load_map_grid(self.map_path)
         else:
@@ -524,6 +560,7 @@ class GameServer:
                 name: [list(t) for t in tiles]
                 for name, tiles in self.explored_tiles.items()
             },
+            "chat_log": self.chat_log,
         }
         with open(filepath, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -1446,12 +1483,20 @@ class GameServer:
             text = intent.get("text", "").strip()
             if not text:
                 return []
+            sender, to = intent.get("from", "DM"), intent.get("to")
+            # The conversation it belongs to: the player written to, or the
+            # player who wrote (the bridge stamps "from" on a player's message).
+            player = to if to else (sender if sender != "DM" else None)
+            if isinstance(player, str) and player:
+                log = self.chat_log.setdefault(player, [])
+                log.append({"from": sender, "text": text})
+                del log[:-CHAT_LOG_LIMIT]
             return [
                 {
                     "type": "event",
                     "action": "chat_message",
-                    "from": intent.get("from", "DM"),
-                    "to": intent.get("to"),
+                    "from": sender,
+                    "to": to,
                     "text": text,
                 }
             ]

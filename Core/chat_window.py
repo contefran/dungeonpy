@@ -46,6 +46,37 @@ class ChatWindow:
             self.window.close()
             self.window = None
 
+    @staticmethod
+    def _lines(messages) -> list[str]:
+        """A conversation as the server holds it, as log lines."""
+        return [f"{m.get('from', 'DM')}: {m.get('text', '')}" for m in messages]
+
+    def _show(self, pc_name: str):
+        """Write a conversation into its tab, if the window has one for it."""
+        if self.window and pc_name in self._pc_names:
+            try:
+                self.window[f"-LOG_{pc_name}-"].update(
+                    "\n".join(self._history.get(pc_name, []))
+                )
+            except Exception:
+                pass
+
+    def load_history(self, chat_log: dict) -> bool:
+        """Take every conversation as the server holds it (a session was
+        loaded).  Returns True if that changed anything shown here."""
+        history = {
+            name: self._lines(messages) for name, messages in chat_log.items() if messages
+        }
+        if history == {name: lines for name, lines in self._history.items() if lines}:
+            return False
+        changed = set(history) | set(self._history)
+        self._history = history
+        self._unread.clear()
+        self._update_title()
+        for name in changed:
+            self._show(name)
+        return True
+
     def rebuild(self, pc_names: list[str]):
         """Rebuild tabs when the PC roster changes (preserves history)."""
         if self.window:
@@ -166,23 +197,19 @@ class ChatWindow:
     # Incoming messages
     # ------------------------------------------------------------------
 
-    def receive(self, pc_name: str, sender: str, text: str):
+    def receive(self, pc_name: str, sender: str, messages):
         """
-        Add a message to a PC's log.
+        A message arrived in a PC's conversation: show the conversation as
+        the server now holds it.
         Called by the Tracker on the GUI thread when a chat_message event arrives.
-        pc_name: which tab to update (Alice's tab for messages to/from Alice).
-        sender:  display name ("DM" or the player's name).
+        pc_name:  which tab to update (Alice's tab for messages to/from Alice).
+        sender:   who wrote it ("DM" or the player's name).
+        messages: that conversation in the server's chat log.  The tab is
+                  written from it, never added to, so a message cannot show
+                  twice however the events and a reload are interleaved.
         """
-        line = f"{sender}: {text}"
-        self._history.setdefault(pc_name, []).append(line)
-        if self.window:
-            try:
-                key = f"-LOG_{pc_name}-"
-                current = self.window[key].get()
-                updated = (current.rstrip("\n") + "\n" + line).lstrip("\n")
-                self.window[key].update(updated)
-            except Exception:
-                pass
+        self._history[pc_name] = self._lines(messages)
+        self._show(pc_name)
         # Notify DM of inbound player message
         if sender != "DM":
             self._unread.add(pc_name)

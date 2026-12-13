@@ -172,6 +172,8 @@ class PlayerClient:
             Combatant.from_dict(c) for c in state.get("combatants", [])
         ]
         self._first_snapshot_ready.set()
+        if "chat_log" in state:  # only in the snapshot made for this player
+            self.server.chat_log = {self.name: list(state["chat_log"])}
         self.server.active_index = state.get("active_index", 0)
         self.server.turn = state.get("turn", 1)
         self.server.door_states = self._parse_key_dict(state.get("door_states", {}))

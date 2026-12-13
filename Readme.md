@@ -72,7 +72,7 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 - DM hosts a WebSocket server; players connect as clients over a local network or the internet
 - Players receive a live-updated map view restricted to their character's LOS
 - A connection dialog lets players enter their name and the DM's address without touching the command line
-- Chat system: private between the DM and each player. The DM has one tab per player character, with per-tab unread notifications; players cannot write to each other
+- Chat system: private between the DM and each player. The DM has one tab per player character, with per-tab unread notifications; players cannot write to each other. The conversations are kept by the DM's session and saved with it: a player who reconnects, even from another computer, gets their own conversation back
 - Optional session password that players must enter to join
 - **Player identity**: on first connection, the Token Composer opens so the player picks a portrait and a frame color; the resulting token icon is saved locally and the identity (color + portrait) is registered with the server. On reconnect the identity is restored automatically — no re-selection needed.
 
@@ -86,7 +86,7 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 - Called automatically when a new player connects; can also be run standalone
 
 ### Session Persistence
-- Full save/load of combatants, map state (open doors, revealed traps, each character's explored tiles), light sources, AoEs and placed objects
+- Full save/load of combatants, map state (open doors, revealed traps, each character's explored tiles), light sources, AoEs, placed objects and the chat with each player
 - Autosave every two minutes, to four rotating files (`Savegames/autosave_1.json` … `autosave_4.json`)
 
 ### Map Creator
@@ -527,11 +527,13 @@ Session files are JSON and live in `Savegames/`:
   ],
   "visibility_radius": 12,
   "map_lit": false,
-  "explored_tiles": { "Aeriael": [[3, 5], [4, 5]] }
+  "explored_tiles": { "Aeriael": [[3, 5], [4, 5]] },
+  "chat_log": { "Aeriael": [ { "from": "DM", "text": "Roll for stealth." },
+                            { "from": "Aeriael", "text": "17!" } ] }
 }
 ```
 
-`initiative` is the list of combatants.
+`initiative` is the list of combatants. `chat_log` holds each player's conversation with the DM (the latest 500 messages); a player is only ever sent their own.
 
 Doors and traps are saved as `"row,column": "open"` or `"closed"`, one table per kind (wooden, iron, secret doors; for a trap, open means revealed), so a session resumes with its doors as they were left. A save made before this was stored loads with every door shut. `explored_tiles` is each character's fog-of-war memory. The map always starts hidden after a load, so the DM can set up before showing it.
 

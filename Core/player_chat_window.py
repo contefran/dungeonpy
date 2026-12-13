@@ -104,7 +104,10 @@ class PlayerChatWindow:
 
             elif event == "SERVER_EVENT":
                 chat_event = values.get(event, {})
-                if chat_event.get("action") == "chat_message":
+                if chat_event.get("type") == "snapshot":
+                    # the history was replaced (see handle_server_event)
+                    self.window["-LOG-"].update("\n".join(self._history))
+                elif chat_event.get("action") == "chat_message":
                     sender = chat_event.get("from", "DM")
                     text = chat_event.get("text", "")
                     self._append(f"{sender}: {text}")
@@ -128,8 +131,24 @@ class PlayerChatWindow:
         if self.window:
             self.window.write_event_value("_TOGGLE_CHAT_", None)
 
+    def history_lines(self, messages) -> list[str]:
+        """The server's record of this player's conversation, as log lines."""
+        return [
+            f"{'You' if m.get('from') == self.player_name else m.get('from', 'DM')}: "
+            f"{m.get('text', '')}"
+            for m in messages
+        ]
+
     def handle_server_event(self, event: dict):
         """Called from the player_client subscriber thread — posts to GUI queue."""
+        if event.get("type") == "snapshot":
+            chat_log = event.get("state", {}).get("chat_log")
+            if chat_log is None:
+                return  # a snapshot for everyone: it carries no chat
+            # The conversation as the DM's server has it, sent on connecting:
+            # it replaces what this window holds (the first snapshot arrives
+            # before the window exists; _build_window() then starts from it).
+            self._history = self.history_lines(chat_log)
         if self.window:
             self.window.write_event_value("SERVER_EVENT", event)
 
