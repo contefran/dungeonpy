@@ -324,6 +324,13 @@ class PlayerClient:
             if ls:
                 self.server.light_sources.append(ls)
 
+        elif action == "light_source_moved":
+            pos, to = event.get("pos"), event.get("to")
+            for ls in self.server.light_sources:
+                if ls["pos"] == pos:
+                    ls["pos"] = to
+                    break
+
         elif action == "light_source_removed":
             pos = event.get("pos")
             self.server.light_sources = [

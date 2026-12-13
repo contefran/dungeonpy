@@ -58,6 +58,7 @@ UNDOABLE_ACTIONS = frozenset(
         "remove_map_object",
         "add_light_source",
         "remove_light_source",
+        "move_light_source",
         "aoe_add",
         "aoe_update",
         "aoe_remove",
@@ -72,6 +73,7 @@ _SIGHT_ACTIONS = frozenset(
         "toggle_door",
         "add_light_source",
         "remove_light_source",
+        "move_light_source",
         "add_combatant",
         "update_combatant",
         "set_visibility_radius",
@@ -112,6 +114,7 @@ def _describe_intent(intent: dict) -> str:
         "remove_map_object": "remove object",
         "add_light_source": "add light",
         "remove_light_source": "remove light",
+        "move_light_source": "move light",
         "aoe_add": "add AoE",
         "aoe_update": "change AoE",
         "aoe_remove": "remove AoE",
@@ -1322,6 +1325,26 @@ class GameServer:
                 self.light_sources.append(ls)
                 return [{"type": "event", "action": "light_source_added", "light": ls}]
             return []
+
+        if action == "move_light_source":
+            # One step, and the light is never absent in between (a remove
+            # followed by an add would make the players' view flicker).
+            pos, to = intent.get("pos"), intent.get("to")
+            try:
+                to = [int(to[0]), int(to[1])]
+            except (TypeError, ValueError, IndexError):
+                return []
+            if self.map_grid and not (
+                0 <= to[1] < len(self.map_grid) and 0 <= to[0] < len(self.map_grid[0])
+            ):
+                return []  # off the map
+            ls = next((s for s in self.light_sources if s["pos"] == pos), None)
+            if ls is None or to == list(pos):
+                return []
+            ls["pos"] = to
+            return [
+                {"type": "event", "action": "light_source_moved", "pos": pos, "to": to}
+            ]
 
         if action == "remove_light_source":
             pos = intent.get("pos")

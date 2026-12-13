@@ -380,7 +380,8 @@ Conditions with a duration (e.g. Invisible for 2 rounds) expire automatically at
 | Zoom | Scroll wheel |
 | Pan | Right-click drag |
 | Add a light source | **LIT+** → set radius, color, intensity → click a tile |
-| Remove a light source | **LIT-** → click the light's tile |
+| Move a light source | With **SEL** active, drag the small **×** disc in the middle of the light's tile to another tile. A light can be carried around the room like a torch this way |
+| Remove a light source | With **SEL** active, click that **×** disc (or **LIT-** → click the light's tile) |
 | Place an object | **OBJ+** → pick an image and its size → click a tile |
 | Remove an object | **OBJ-** → click the object |
 | Add an AoE | **AOE** → pick shape, size, color → click to place (sphere: one click; cone/line: click anchor then click direction) |

@@ -51,6 +51,14 @@ def _aoe_remove_rect(aoe: dict, ts: int, ox: int, oy: int) -> "pygame.Rect":
     return pygame.Rect(int(ac * ts + ox) - 8, int(ar * ts + oy) - 8, 16, 16)
 
 
+def _light_handle_rect(pos, ts: int, ox: int, oy: int) -> "pygame.Rect":
+    """Return the screen rect of the handle of the light on tile *pos*: a
+    16 px disc in the middle of its tile (drag to move, click to remove)."""
+    cx = pos[0] * ts + ox + ts // 2
+    cy = pos[1] * ts + oy + ts // 2
+    return pygame.Rect(cx - 8, cy - 8, 16, 16)
+
+
 def _aoe_hide_rect(aoe: dict, ts: int, ox: int, oy: int) -> "pygame.Rect":
     """Return the screen rect of the eye (hide/show) toggle button for *aoe* — DM only."""
     rm = _aoe_remove_rect(aoe, ts, ox, oy)
@@ -132,6 +140,11 @@ class MapManager:
             0.0,
             0.0,
         ]  # current preview anchor during drag
+        # Placed light whose handle is held down (DM): a drag moves it, a
+        # plain click removes it.  Decided on release, like the AoE handle.
+        self._dragging_light: dict | None = None
+        self._dragging_light_start: tuple = (0, 0)  # mouse px at press
+        self._dragging_light_committed: bool = False  # moved past the threshold
         self._rotating_aoe: dict | None = None  # AoE being rotation-dragged
         self._rotating_aoe_start: tuple = (
             0,
@@ -411,6 +424,7 @@ class MapManager:
             screen, self.selected_token, self.server.get_active(), (mx, my)
         )
         self.draw_aoe_widgets(screen)
+        self.draw_light_handles(screen, (mx, my))
         self._draw_measure(screen, (mx, my))
         self.draw_minimap(screen)
         if self.ui_font:
@@ -1026,6 +1040,85 @@ class MapManager:
                 )
             )
 
+    def _light_at_handle(self, mx, my):
+        """The placed light whose handle is under pixel (mx, my), or None.
+        Only the DM has handles, and they react with the SEL tool only;
+        carried lights have none (they are tokens)."""
+        if self._player_name is not None or not self.map_data:
+            return None
+        if self.active_tool != "select":
+            return None  # another tool owns the click (highlight, place, ...)
+        ts, ox, oy = self.tile_size, self.offset_x, self.offset_y
+        for light in reversed(self.server.light_sources):  # topmost drawn first
+            pos = light.get("pos")
+            if pos and _light_handle_rect(pos, ts, ox, oy).collidepoint(mx, my):
+                return light
+        return None
+
+    def _drag_light(self, mx, my):
+        """Mouse moved while a light handle is held: past the threshold it
+        becomes a move (before that, a release is a click: remove)."""
+        if self._dragging_light is not None and not self._dragging_light_committed:
+            sx, sy = self._dragging_light_start
+            if math.hypot(mx - sx, my - sy) > 4:
+                self._dragging_light_committed = True
+
+    def _drop_light(self, mx, my):
+        """Mouse released on a held light handle: move the light to the tile
+        under the cursor if it was dragged, remove it if it was just clicked."""
+        light, moved = self._dragging_light, self._dragging_light_committed
+        self._dragging_light = None
+        self._dragging_light_committed = False
+        if light is None:
+            return
+        if not moved:
+            self._submit({"action": "remove_light_source", "pos": light["pos"]})
+            return
+        col = (mx - self.offset_x) // self.tile_size
+        row = (my - self.offset_y) // self.tile_size
+        on_map = 0 <= row < len(self.map_data) and 0 <= col < len(self.map_data[0])
+        if on_map and [col, row] != list(light["pos"]):
+            self._submit(
+                {"action": "move_light_source", "pos": light["pos"], "to": [col, row]}
+            )
+        # dropped off the map, or back on its own tile: nothing happens
+
+    def draw_light_handles(self, screen, mouse_pos=None):
+        """Draw the handle of every placed light (DM only), on top of tokens:
+        a disc in the light's colour with an ×.  The one being dragged
+        follows the cursor, and the tile it would land on is outlined."""
+        if self._player_name is not None or not self.map_data:
+            return
+        ts, ox, oy = self.tile_size, self.offset_x, self.offset_y
+        col0, col1, row0, row1 = self._visible_tiles(screen)
+        for light in self.server.light_sources:
+            pos = light.get("pos")
+            if not pos:
+                continue
+            dragged = light is self._dragging_light and self._dragging_light_committed
+            if dragged and mouse_pos:
+                mx, my = mouse_pos
+                col, row = (mx - ox) // ts, (my - oy) // ts
+                if 0 <= row < len(self.map_data) and 0 <= col < len(self.map_data[0]):
+                    pygame.draw.rect(
+                        screen, (255, 255, 255), (col * ts + ox, row * ts + oy, ts, ts), 2
+                    )
+                center = (mx, my)
+            elif col0 <= pos[0] < col1 and row0 <= pos[1] < row1:
+                center = _light_handle_rect(pos, ts, ox, oy).center
+            else:
+                continue
+            color = light.get("color", "warm")
+            rgb = self._LIGHT_COLORS.get(color, (255, 180, 60))
+            dark = color == "black"
+            fill = (45, 45, 55) if dark else rgb
+            mark = (255, 255, 255) if dark else (40, 30, 20)
+            pygame.draw.circle(screen, fill, center, 8)
+            pygame.draw.circle(screen, mark, center, 8, 1)
+            if self._toolbar_font:
+                lbl = self._toolbar_font.render("\u00d7", True, mark)
+                screen.blit(lbl, lbl.get_rect(center=center))
+
     def draw_aoe_widgets(self, screen):
         """Draw per-AoE control widgets (×, eye, ↺) on top of tokens."""
         if not self.map_data or self.active_tool in (
@@ -1233,6 +1326,9 @@ class MapManager:
 
         elif action == "light_source_removed":
             pass  # server.light_sources already updated; rendering picks up on next frame
+
+        elif action == "light_source_moved":
+            pass  # the same: the light's pos is already the new one
 
         elif action == "aoe_added":
             pass  # server.aoe_areas already updated; draw_aoes picks up on next frame
@@ -2623,7 +2719,11 @@ class MapManager:
                 elif event.type == pygame.MOUSEBUTTONDOWN:
                     if event.button == 1:
                         self.handle_click(event.pos, 1)
-                        if self._dragging_aoe is None and self._rotating_aoe is None:
+                        if (
+                            self._dragging_aoe is None
+                            and self._rotating_aoe is None
+                            and self._dragging_light is None
+                        ):
                             self.start_drag(*event.pos)
                     elif event.button == 3:
                         if self._ruler_start is not None:
@@ -2670,6 +2770,8 @@ class MapManager:
                                 )
                             self._dragging_aoe = None
                             self._dragging_aoe_committed = False
+                        elif self._dragging_light is not None:
+                            self._drop_light(*event.pos)
                         else:
                             self.drop_token(*event.pos)
                     elif event.button == 3:
@@ -2679,6 +2781,7 @@ class MapManager:
                     self.update_panning(event.pos)
                     self.drag_token(*event.pos)
                     mx, my = event.pos
+                    self._drag_light(mx, my)
                     if self.active_tool == "aoe_rotate" and self._aoe_anchor:
                         ac, ar = self._aoe_anchor
                         cx = ac * self.tile_size + self.offset_x
@@ -2848,6 +2951,16 @@ class MapManager:
                     self._dragging_aoe_committed = False
                     self._dragging_aoe_anchor = list(aoe["anchor"])
                     return
+
+        # Light handle (DM) — a drag moves the light, a click removes it;
+        # which of the two is decided on release.
+        if button == 1:
+            light = self._light_at_handle(mx, my)
+            if light is not None:
+                self._dragging_light = light
+                self._dragging_light_start = (mx, my)
+                self._dragging_light_committed = False
+                return
 
         # AoE placement tools
         if button == 1 and self.active_tool == "aoe_place":
@@ -3079,6 +3192,7 @@ class MapManager:
             self.dragging_token is not None
             or self._dragging_aoe is not None
             or self._rotating_aoe is not None
+            or self._dragging_light is not None
         )
 
     def _drop_tile(self, mx, my) -> tuple:
