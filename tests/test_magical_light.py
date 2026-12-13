@@ -242,7 +242,10 @@ def test_player_sees_into_the_cancelled_part_and_the_rest_stays_black():
     mm = player_map([DARK, LIGHT])
     assert cols(mm._current_los) == [6, 7, 8, 9, 10, 11]
     assert cols(mm._dark_shown) == [4, 5]  # the black zone, minus the hole
-    assert cols(mm._darkness_cancelled) == [6, 7]
+    # where the two overlap (columns 6, 7) neither is drawn: the light's
+    # tint is on the rest of its zone only
+    tinted = [cols(tiles) for aoe, tiles in mm._scene_aoes if aoe["color"] == MAGICAL_LIGHT]
+    assert tinted == [[8, 9]]
 
 
 def test_player_map_follows_a_magical_light_being_added_and_removed():

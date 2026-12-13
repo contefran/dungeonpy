@@ -54,7 +54,7 @@ A Dungeon Master toolkit for virtual tabletop D&D sessions. DungeonPy runs two s
 - Map objects: place furniture and decorations with configurable width × height in tiles
 - Lighting system: place light sources with configurable radius, color, and intensity; light is blocked by walls and travels in straight lines (LOS-aware). Each light has a small handle on the DM's map to move it, put it out or light it again, or remove it. A lit area is seen from any distance, but only along a clear line: light never shows what is behind a wall
 - **Carried light**: the DM can give any character a light of a chosen radius (a torch, a lantern) that moves with its token and lights the way for everyone who can see it
-- **Area of Effect overlays**: place sphere, cone, or line AoEs with configurable size and color; AoE spread is blocked by walls and closed doors (LOS-aware); players can place their own AoEs when permitted by the DM
+- **Area of Effect overlays**: place sphere, cone, or line AoEs with configurable size and color; AoE spread is blocked by walls and closed doors (LOS-aware); players can place their own AoEs when permitted by the DM. A player sees an AoE on the tiles their character has in sight
 - **Ruler**: measure a distance in feet between two tiles (5 ft per tile, diagonals counted 5-10-5); dragging a token shows how far it moves
 - **Dice mat**: the DM and the players throw d4 to d100 from the map window. The server rolls. A throw is seen by whoever threw it and by the DM, not by the other players
 
@@ -374,7 +374,7 @@ Conditions with a duration (e.g. Invisible for 2 rounds) expire automatically at
 | Place a token | With **SEL** active, click an empty floor tile (places the next unplaced combatant, named at the bottom of the map) |
 | Move a token | Drag it to a new tile |
 | Select a token | Click it — syncs selection with the tracker |
-| Open or shut a door | Click a door tile. The same click opens a secret door and reveals a trap |
+| Open or shut a door | Click a door tile. The same click opens a secret door and reveals a trap. A player's map shows the change when their character sees it: until then it keeps the door as it was last seen, a secret door as a wall and a trap as plain floor |
 | Highlight a tile | **HL** → click a tile (click again to remove it). **CLR** removes all your highlights |
 | Measure a distance | **RULER** → drag from one tile to another. Dragging a token also shows how far it has moved. Only you see your measurements |
 | Zoom | Scroll wheel |
@@ -422,7 +422,7 @@ When you launch DungeonPy and select **Player**, a dialog asks for your characte
 
 Your map opens once the DM has placed your token and the map is shown; until then only the chat window is open.
 
-You see only the tiles your character can currently see. Tiles you have seen before remain as an almost black memory, and tiles you have never seen are black. On a dark map you see only what a light falls on; the rest of the room stays dark even right next to you — unless your character has **Darkvision**, which shows everything in line within its range, lit or not. Creatures with the **Invisible** condition are hidden unless your character has **See Invisible**, or **True Sight** and they are within its range; creatures with the **Hidden** condition are never visible on your map. A zone of magical **Darkness** shows as solid blackness: you cannot see into it or past it. Standing inside one, your whole map goes black — only the grid, tile highlights and your own token remain — until you step out. The **True Sight** condition sees through it, and in the dark, as far as its range goes: Darkness beyond that range is as solid as for anyone else.
+You see only the tiles your character can currently see. Tiles you have seen before remain as an almost black memory, and tiles you have never seen are black. Doors are drawn as your character last saw them: a door opened or shut out of sight changes on your map only when you see it again (an open door you look through to a lit room counts as seen). This memory is kept by the DM's session, so it is still there after you reconnect. On a dark map you see only what a light falls on; the rest of the room stays dark even right next to you — unless your character has **Darkvision**, which shows everything in line within its range, lit or not. Creatures with the **Invisible** condition are hidden unless your character has **See Invisible**, or **True Sight** and they are within its range; creatures with the **Hidden** condition are never visible on your map. A zone of magical **Darkness** shows as solid blackness: you cannot see into it or past it. Standing inside one, your whole map goes black — only the grid, tile highlights and your own token remain — until you step out. The **True Sight** condition sees through it, and in the dark, as far as its range goes: Darkness beyond that range is as solid as for anyone else.
 
 ---
 
@@ -472,7 +472,7 @@ A player's client cannot act for another player, cannot do what is reserved for 
 
 The program and its example maps are public; your own maps and saved sessions are yours. A player who had them could start the program as DM and look through them, so do not hand out your `Maps/` and `Savegames/` folders, and do not publish campaign maps where your players can read them. Players need neither folder: their map arrives over the network.
 
-While playing, a connected player's program still receives the whole map and every creature, and hides what the character cannot see. A player who modifies the program could show it. Sending each player only what their character has seen is planned.
+While playing, a connected player's program is sent only what their character sees of the lights, the areas of effect and the doors: a light with no glow in sight, an area of effect out of sight, a door never seen or changed since are not known to it. It still receives the whole map layout and every creature, and hides what the character cannot see; a player who modifies the program could show those. Sending only the part of the map the character has seen is in progress.
 
 ### Summary
 
@@ -541,7 +541,7 @@ Session files are JSON and live in `Savegames/`:
 
 `map_path` names the map relative to the program's folder when the map is inside it (as the maps in `Maps/` are), so a saved session can be started from anywhere, moved with the folder, or opened on another machine. A map kept elsewhere is saved with its full path. An older save holding a full path from another machine still loads if a map of that name is in `Maps/`.
 
-`initiative` is the list of combatants. `chat_log` holds each player's conversation with the DM (the latest 500 messages); a player is only ever sent their own.
+`initiative` is the list of combatants. `known_doors` (not shown above) holds, for each player, the doors and traps their character has seen and the state each was last seen in. `chat_log` holds each player's conversation with the DM (the latest 500 messages); a player is only ever sent their own.
 
 Doors and traps are saved as `"row,column": "open"` or `"closed"`, one table per kind (wooden, iron, secret doors; for a trap, open means revealed), so a session resumes with its doors as they were left. A save made before this was stored loads with every door shut. `explored_tiles` is each character's fog-of-war memory. The map always starts hidden after a load, so the DM can set up before showing it.
 

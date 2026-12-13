@@ -5,7 +5,7 @@ from Core.log_utils import log_msg
 from Core.aoe import AOE_COLOR_NAMES, DARKNESS, MAGICAL_LIGHT, ZONE_LABELS
 from Core.aoe import aoe_tiles as _aoe_tiles, is_active_darkness
 from Core.aoe import is_active_magical_light, sight_zones, zone_signature
-from Core.los import compute_los, hidden_darkness, in_range
+from Core.los import compute_los, in_range
 from Core.dice_mat import DiceMat, draw_toolbar_icon as _draw_dice_icon
 from Core.ruler import draw_measurement, grid_distance_feet
 import math
@@ -209,19 +209,19 @@ class MapManager:
         self._current_los: set = set()  # (col, row) tiles visible this frame
         self._fog_surface: pygame.Surface | None = None  # cached per-frame fog overlay
         # Last-seen door states (fog-gated): only updated when tile is in LOS
-        self._player_door_states: dict = {}  # (row, col) → state
-        self._player_iron_door_states: dict = {}  # (row, col) → state
-        self._player_secret_door_states: dict = {}  # (row, col) → state
         # Tile sets to drop from the fog memory after an undo.  Filled by the
         # event thread, emptied by the render thread in _update_los().
         self._pending_forget: list = []
-        # What the current LOS set was computed from; None = compute it again.
-        self._los_signature: tuple | None = None
-        # The view (from the DM's server) that the sight state was last
-        # derived from; see _update_los().
+        # The player view (from the DM's server) that the map's sight state
+        # was last taken from; None = take the current one again.  See
+        # _update_los().
         self._view_applied: dict | None = None
-        # Darkness zones in effect: tile set per zone, their union, and what
-        # they were computed from (see _darkness_now()).
+        # From that view: the glows and the AoE tiles to draw, as
+        # [(light or AoE, tiles)].
+        self._scene_lights: list = []
+        self._scene_aoes: list = []
+        # The DM's map only — Darkness zones in effect: tile set per zone,
+        # their union, and what they were computed from (see _darkness_now()).
         self._darkness_key: tuple | None = None
         self._darkness_zones: list = []
         # Tiles where Magical Light cancelled Darkness, and the Magical Light
@@ -229,9 +229,6 @@ class MapManager:
         self._darkness_cancelled: frozenset = frozenset()
         self._light_zones: list = []
         self._darkness_all: frozenset = frozenset()
-        # Darkness tiles this player does not see through: all of them, or
-        # with True Sight those beyond its range.  Empty for the DM.
-        self._darkness_hidden: frozenset = frozenset()
         # Tiles to paint as solid darkness on a player's map: the part the
         # player cannot see through of each zone they are looking at.
         self._dark_shown: set = set()
@@ -906,26 +903,31 @@ class MapManager:
         )
 
     def draw_lights(self, screen):
-        """Draw LOS-aware tile-based light glows above the map, below fog.
-        Uses compute_los so walls and corners block the light correctly.
-        Wall and void tiles are excluded from illumination.
+        """Draw the light glows above the map, below fog: a tint on every
+        floor tile a light has a straight line to, fading with the distance.
 
-        A player sees a glow only on the tiles in sight right now: a light is
-        not part of what is remembered about an explored area, so it does not
-        show through the fog (and neither does one lit or put out since)."""
-        lights = self.server.all_lights()  # placed and carried
-        if not lights or not self.map_data:
+        The DM's map works the glows out from the lights themselves.  A
+        player's map is sent them by the DM's server, cut to the tiles in
+        sight right now (``_scene_lights``, see _update_los): a light is not
+        part of what is remembered about an explored area, so it does not
+        show through the fog, and a light with nothing in sight is not known
+        to the player's program at all."""
+        if not self.map_data:
             return
-        ts = self.tile_size
-        tile_surf = pygame.Surface((ts, ts), pygame.SRCALPHA)
-        col0, col1, row0, row1 = self._visible_tiles(screen)
-        in_sight = self._current_los if self._player_name else None
+        bounds = self._visible_tiles(screen)
+        col0, col1, row0, row1 = bounds
+        tile_surf = pygame.Surface((self.tile_size, self.tile_size), pygame.SRCALPHA)
+        if self._player_name:
+            for light, tiles in self._scene_lights:
+                self._paint_glow(screen, tile_surf, light, tiles, bounds)
+            return
+        lights = self.server.all_lights()  # placed and carried
+        if not lights:
+            return
         darkness = self._darkness_now()  # swallows light: for the DM's view too
         for ls in lights:
             pos = ls.get("pos")
             radius = ls.get("radius", 4)
-            color = ls.get("color", "warm")
-            alpha_max = ls.get("alpha", 60)
             if pos is None:
                 continue
             lc, lr = pos
@@ -938,8 +940,6 @@ class MapManager:
                 or lr - radius >= row1
             ):
                 continue  # nothing this light reaches is on screen
-            rgb = self._LIGHT_COLORS.get(color, (255, 180, 60))
-            is_dark = color == "black"
             lit_tiles = compute_los(
                 self.map_data,
                 pos,
@@ -949,40 +949,58 @@ class MapManager:
                 self.server.secret_door_states,
                 blocked=darkness,
             )
-            for tc, tr in lit_tiles:
-                if (tc, tr) in darkness:
-                    continue
-                # Skip tiles off screen and non-floor tiles (walls, voids)
-                if not (row0 <= tr < row1 and col0 <= tc < col1):
-                    continue
-                if in_sight is not None and (tc, tr) not in in_sight:
-                    continue  # player: remembered or unexplored tile
-                tile_type = self.map_data[tr][tc]
-                if tile_type in (0, 2):  # void, wall
-                    continue
-                dist = math.sqrt((tc - lc) ** 2 + (tr - lr) ** 2)
-                t = max(0.0, 1.0 - dist / radius)
-                alpha = int(alpha_max * (t**0.55))
-                if alpha <= 0:
-                    continue
-                x = tc * ts + self.offset_x
-                y = tr * ts + self.offset_y
-                if is_dark:
-                    # Magical darkness: darken the tile with a semi-transparent black overlay
-                    tile_surf.fill((0, 0, 0, alpha))
-                    screen.blit(tile_surf, (x, y))
-                else:
-                    # Pre-multiply RGB by alpha so the ADD blend honours the intensity slider.
-                    # BLEND_RGBA_ADD ignores the alpha channel — it adds R,G,B directly,
-                    # so we scale the colour down instead of relying on alpha.
-                    r = rgb[0] * alpha // 255
-                    g = rgb[1] * alpha // 255
-                    b = rgb[2] * alpha // 255
-                    tile_surf.fill((r, g, b, 255))
-                    screen.blit(tile_surf, (x, y), special_flags=pygame.BLEND_RGBA_ADD)
+            tiles = [
+                (tc, tr)
+                for tc, tr in lit_tiles
+                if (tc, tr) not in darkness and self.map_data[tr][tc] not in (0, 2)
+            ]
+            self._paint_glow(screen, tile_surf, ls, tiles, bounds)
+
+    def _paint_glow(self, screen, tile_surf, light, tiles, bounds):
+        """Tint *tiles* with the glow of *light* (``pos``, ``radius``,
+        ``color``, ``alpha``), fading with the distance from it.  *bounds*
+        are the tiles on screen (see _visible_tiles)."""
+        col0, col1, row0, row1 = bounds
+        ts = self.tile_size
+        lc, lr = light["pos"]
+        radius = light.get("radius", 4)
+        color = light.get("color", "warm")
+        alpha_max = light.get("alpha", 60)
+        rgb = self._LIGHT_COLORS.get(color, (255, 180, 60))
+        is_dark = color == "black"
+        for tc, tr in tiles:
+            if not (row0 <= tr < row1 and col0 <= tc < col1):
+                continue  # off screen
+            dist = math.sqrt((tc - lc) ** 2 + (tr - lr) ** 2)
+            t = max(0.0, 1.0 - dist / radius)
+            alpha = int(alpha_max * (t**0.55))
+            if alpha <= 0:
+                continue
+            x = tc * ts + self.offset_x
+            y = tr * ts + self.offset_y
+            if is_dark:
+                # Magical darkness: darken the tile with a semi-transparent black overlay
+                tile_surf.fill((0, 0, 0, alpha))
+                screen.blit(tile_surf, (x, y))
+            else:
+                # Pre-multiply RGB by alpha so the ADD blend honours the intensity slider.
+                # BLEND_RGBA_ADD ignores the alpha channel — it adds R,G,B directly,
+                # so we scale the colour down instead of relying on alpha.
+                r = rgb[0] * alpha // 255
+                g = rgb[1] * alpha // 255
+                b = rgb[2] * alpha // 255
+                tile_surf.fill((r, g, b, 255))
+                screen.blit(tile_surf, (x, y), special_flags=pygame.BLEND_RGBA_ADD)
 
     def draw_aoes(self, screen):
-        """Draw AoE tile overlays (before fog). Widgets are drawn separately by draw_aoe_widgets."""
+        """Draw AoE tile overlays (before fog). Widgets are drawn separately by draw_aoe_widgets.
+
+        The DM's map works out which tiles each AoE covers.  A player's map
+        is sent, by the DM's server, the tiles to tint of each AoE it may
+        show (``_scene_aoes``, see _update_los): those in sight, and for the
+        player's own AoEs those explored.  Only the previews of what the
+        player is placing, moving or turning are worked out here, from the
+        map as the player knows it."""
         if not self.map_data:
             return
         ts = self.tile_size
@@ -991,9 +1009,7 @@ class MapManager:
         ox, oy = self.offset_x, self.offset_y
         is_dm = self._player_name is None
 
-        self._darkness_now()  # the cancelled tiles, for the two zones below
-
-        def _paint(aoe_dict):
+        def _tint(aoe_dict, tiles):
             color = aoe_dict.get("color", "red")
             rgb = self._AOE_COLORS.get(color, (220, 40, 40))
             alpha = self._AOE_ALPHAS.get(color, self._AOE_ALPHA)
@@ -1001,6 +1017,10 @@ class MapManager:
                 alpha //= 2  # not shown to the players yet
             surf = pygame.Surface((ts, ts), pygame.SRCALPHA)
             surf.fill((*rgb, alpha))
+            for c, r in tiles:
+                screen.blit(surf, (c * ts + ox, r * ts + oy))
+
+        def _paint(aoe_dict):
             tiles = _aoe_tiles(
                 aoe_dict,
                 rows,
@@ -1011,31 +1031,28 @@ class MapManager:
                 self.server.secret_door_states,
             )
             # Where Darkness and Magical Light overlap they cancel: neither
-            # is drawn there.  A player sees the light's glow only on tiles
-            # in sight, as for any light.
+            # is drawn there.
             if is_active_darkness(aoe_dict) or is_active_magical_light(aoe_dict):
                 tiles -= self._darkness_cancelled
-                if is_active_magical_light(aoe_dict) and not is_dm:
-                    tiles &= self._current_los
-                if is_active_darkness(aoe_dict) and not is_dm:
-                    # The overlay only where this player sees through the
-                    # zone (True Sight, within its range); the rest of it is
-                    # solid blackness: _draw_darkness().
-                    tiles -= self._darkness_hidden
-            for c, r in tiles:
-                screen.blit(surf, (c * ts + ox, r * ts + oy))
+            _tint(aoe_dict, tiles)
 
         dragging_id = self._dragging_aoe["id"] if self._dragging_aoe else None
         rotating_id = self._rotating_aoe["id"] if self._rotating_aoe else None
-        for aoe in self.server.aoe_areas:
-            if aoe["id"] == dragging_id and self._dragging_aoe_committed:
-                continue
-            if aoe["id"] == rotating_id and self._rotating_aoe_committed:
-                continue
-            hidden = aoe.get("hidden", False)
-            if hidden and not is_dm and aoe.get("owner") != self._player_name:
-                continue  # hidden AoEs invisible to players who don't own them
-            _paint(aoe)
+        if is_dm:
+            self._darkness_now()  # the cancelled tiles, for the two zones
+            for aoe in self.server.aoe_areas:
+                if aoe["id"] == dragging_id and self._dragging_aoe_committed:
+                    continue
+                if aoe["id"] == rotating_id and self._rotating_aoe_committed:
+                    continue
+                _paint(aoe)
+        else:
+            for aoe, tiles in self._scene_aoes:
+                if aoe["id"] == dragging_id and self._dragging_aoe_committed:
+                    continue
+                if aoe["id"] == rotating_id and self._rotating_aoe_committed:
+                    continue
+                _tint(aoe, tiles)
 
         if self._dragging_aoe is not None and self._dragging_aoe_committed:
             _paint(dict(self._dragging_aoe, anchor=list(self._dragging_aoe_anchor)))
@@ -1348,9 +1365,7 @@ class MapManager:
             # Map coords are now meaningless for old fog state — full reset
             if self._player_name:
                 self._explored_tiles = set()
-                self._player_door_states = {}
-                self._player_iron_door_states = {}
-                self._player_secret_door_states = {}
+                self.server.known_doors.pop(self._player_name, None)
 
         elif action == "visibility_radius_changed":
             pass  # server.visibility_radius already updated by player_client; LOS recomputed next frame
@@ -1957,15 +1972,14 @@ class MapManager:
         """
         while self._pending_forget:
             tiles = self._pending_forget.pop(0)
-            self._los_signature = None  # re-add whatever is still in sight
+            self._view_applied = None  # re-add whatever is still in sight
             self._explored_tiles -= tiles
-            for memory in (
-                self._player_door_states,
-                self._player_iron_door_states,
-                self._player_secret_door_states,
-            ):
+            # (The DM's server has already dropped what was seen of the doors
+            # on those tiles; this is for a map with no server behind it.)
+            known = self.server.known_doors.get(self._player_name)
+            if known:
                 for c, r in tiles:
-                    memory.pop((r, c), None)
+                    known.pop((r, c), None)
 
     def _darkness_now(self) -> frozenset:
         """Tiles still under Darkness, after Magical Light has cancelled what
@@ -2039,101 +2053,72 @@ class MapManager:
                     (col * ts + self.offset_x, row * ts + self.offset_y, ts, ts),
                 )
 
-    def _learn_door_states(self, tiles) -> bool:
-        """Remember the true state of every door on *tiles* (the tiles in
-        sight).  A door the server holds no state for is closed, so its entry
-        is dropped.  Returns True if anything the player remembered changed."""
-        changed = False
-        memories = (
-            (self._player_door_states, self.server.door_states),
-            (self._player_iron_door_states, self.server.iron_door_states),
-            (self._player_secret_door_states, self.server.secret_door_states),
-        )
-        for c, r in tiles:
-            k = (r, c)
-            for memory, actual in memories:
-                if k in actual:
-                    if memory.get(k) != actual[k]:
-                        memory[k] = actual[k]
-                        changed = True
-                elif k in memory:
-                    del memory[k]
-                    changed = True
-        return changed
+    def _door_state(self, tile: int, key) -> str | None:
+        """The state to draw the door or trap of type *tile* on *key*
+        ``(row, col)`` in: for the DM the one it is in; for a player the one
+        it had when the character last saw it (None: never seen), which the
+        DM's server keeps and sends (``server.known_doors``)."""
+        if self._player_name:
+            return self.server.known_doors.get(self._player_name, {}).get(key)
+        states = {
+            3: self.server.door_states,
+            4: self.server.iron_door_states,
+            5: self.server.secret_door_states,
+            6: self.server.trap_states,
+        }[tile]
+        return states.get(key)
 
     def _update_los(self):
-        """Bring what the player's character sees up to date.
+        """Bring what the player's map draws around the character up to date.
 
-        The view itself (tiles in sight, their light levels, the face of the
-        Darkness looked at) is not worked out here: it comes from the DM's
-        server, which sends it whenever it changes (``server.player_view``
-        on the player's mirror).  This takes it and derives what the drawing
-        needs: the explored tiles, the memory of doors, how Darkness is
-        painted.  A map with no DM server behind it (a test, a map run on its
-        own) gets the view from the same function the server uses.
+        None of it is worked out here.  The DM's server sends each player a
+        *player view* whenever it changes (``server.player_view`` on the
+        player's mirror; see protocol.py): the tiles in sight and their
+        light, the glows and AoE tiles on them, the Darkness to paint.  This
+        takes it, and adds the tiles in sight to the explored ones.  A map
+        with no DM server behind it (a test, a map run on its own) gets the
+        view from the same function the server uses.
         """
         self._apply_forgotten_tiles()
-        if not self.map_data or not self._player_name:
+        token = None
+        if self.map_data and self._player_name:
+            token = next(
+                (
+                    c
+                    for c in self.server.combatants
+                    if c.name == self._player_name and c.pos
+                ),
+                None,
+            )
+        if token is None:  # the DM's map, or a player with no token on it
             self._current_los = set()
+            self._light_levels = {}
             self._dark_shown = set()
-            self._darkness_hidden = frozenset()
             self._blind = False
-            self._los_signature = None
+            self._scene_lights = []
+            self._scene_aoes = []
+            self._view_applied = None
             return
-        token = next(
-            (
-                c
-                for c in self.server.combatants
-                if c.name == self._player_name and c.pos
-            ),
-            None,
-        )
-        if not token:
-            self._current_los = set()
-            self._dark_shown = set()
-            # A player with no token on the map sees through nothing
-            self._darkness_hidden = self._darkness_now()
-            self._blind = False
-            self._los_signature = None
-            return
-        # LOS origin = centre tile of the footprint
-        s = token.size
-        los_origin = [token.pos[0] + s // 2, token.pos[1] + s // 2]
-
-        darkness = self._darkness_now()
-        true_sight = token.true_sight_range()
-        hidden = hidden_darkness(darkness, los_origin, true_sight)
 
         view = self.server.player_view
         if view is None:  # no DM server behind this map
-            view = self.server.view_of(token, map_grid=self.map_data)
+            self.server.learn_doors(token, map_grid=self.map_data)
+            view = self.server.player_view_of(
+                token, map_grid=self.map_data, explored=self._explored_tiles
+            )
 
-        # This runs every frame; everything below is skipped while the view
-        # is the one already taken and what is derived from it locally (the
-        # painting of Darkness) has nothing new to go by.
-        signature = (tuple(los_origin), self._darkness_key, true_sight)
-        if view is self._view_applied and signature == self._los_signature:
+        # This runs every frame; the rest is skipped while the view is the
+        # one already taken (forgetting tiles makes it be taken again).
+        if view is self._view_applied:
             return
-        los = set(view["visible"])
-        dark_seen = view["dark_seen"]
-        # The doors in sight are remembered as they are now.
-        self._learn_door_states(los)
         self._view_applied = view
-        self._current_los = los
+        self._current_los = set(view["visible"])
         self._light_levels = dict(view["levels"])
-        self._darkness_hidden = hidden
-        self._blind = tuple(los_origin) in hidden
-        # A zone the player is looking at is painted whole, except what
-        # True Sight sees through.
-        self._dark_shown = set()
-        for zone in self._darkness_zones:
-            if zone & dark_seen:
-                self._dark_shown |= zone & hidden
-
-        # Accumulate into local explored set (server is authoritative but this keeps
-        # rendering smooth without waiting for the server round-trip)
+        self._dark_shown = set(view["dark_shown"])
+        self._blind = view["blind"]
+        self._scene_lights = view["lights"]
+        self._scene_aoes = view["aoes"]
         self._explored_tiles.update(self._current_los)
-        self._los_signature = signature
 
     def _visible_tiles(self, screen) -> tuple:
         """Tiles that are at least partly inside the map area of the window,
@@ -2242,16 +2227,8 @@ class MapManager:
     # ------------------------------------------------------------------
 
     def draw_map(self, screen):
-        # In player mode use fog-gated door states so doors only visually change
-        # when the player has LOS on them.
-        door_st = (
-            self._player_door_states if self._player_name else self.server.door_states
-        )
-        iron_st = (
-            self._player_iron_door_states
-            if self._player_name
-            else self.server.iron_door_states
-        )
+        # A player's map draws each door and trap as the character last saw
+        # it (see _door_state): it only changes when it is seen again.
         col0, col1, row0, row1 = self._visible_tiles(screen)
         for row in range(row0, row1):
             for col in range(col0, col1):
@@ -2270,13 +2247,13 @@ class MapManager:
                     screen.blit(self.wall_texture, (x, y))
                 elif tile == 3:  # wooden door
                     screen.blit(self.floor_texture, (x, y))
-                    if door_st.get(key) == "open":
+                    if self._door_state(tile, key) == "open":
                         screen.blit(self.wooden_door_open_texture, (x, y))
                     else:
                         screen.blit(self.wooden_door_closed_texture, (x, y))
                 elif tile == 4:  # iron door
                     screen.blit(self.floor_texture, (x, y))
-                    if iron_st.get(key) == "open":
+                    if self._door_state(tile, key) == "open":
                         screen.blit(self.iron_door_open_texture, (x, y))
                     else:
                         screen.blit(self.iron_door_closed_texture, (x, y))
@@ -2284,16 +2261,11 @@ class MapManager:
                     tile == 5
                 ):  # secret door — wall until opened (fog-gated per player)
                     screen.blit(self.wall_texture, (x, y))
-                    secret_st = (
-                        self._player_secret_door_states
-                        if self._player_name
-                        else self.server.secret_door_states
-                    )
-                    if secret_st.get(key) == "open":
+                    if self._door_state(tile, key) == "open":
                         screen.blit(self.iron_door_open_texture, (x, y))
                 elif tile == 6:  # trap — looks like floor until revealed
                     screen.blit(self.floor_texture, (x, y))
-                    if self.server.trap_states.get(key) == "open":
+                    if self._door_state(tile, key) == "open":
                         screen.blit(self.trap_texture, (x, y))
                 elif tile == 16:  # grass ('g')
                     screen.blit(self.grass_texture, (x, y))
@@ -2564,7 +2536,7 @@ class MapManager:
         *size*.  Rebuilt only when what the player sees or remembers changes."""
         key = (
             id(self.map_data),
-            self._los_signature,
+            id(self._view_applied),
             len(self._explored_tiles),
             len(self._current_los),
             size,
@@ -3242,11 +3214,7 @@ class MapManager:
         if self._player_name:
             if (col, row) not in self._explored_tiles:
                 return False
-            if tile == 3 and self._player_door_states.get((row, col)) != "open":
-                return False
-            if tile == 4 and self._player_iron_door_states.get((row, col)) != "open":
-                return False
-            if tile == 5 and self._player_secret_door_states.get((row, col)) != "open":
+            if tile in (3, 4, 5) and self._door_state(tile, (row, col)) != "open":
                 return False
         else:
             if tile == 5:

@@ -354,6 +354,11 @@ class WSBridge:
                     elif intent.get("action") == "chat_message":
                         intent = dict(intent)
                         intent["from"] = client["name"]
+                    elif intent.get("action") == "aoe_add":
+                        # A player's AoE is that player's, whatever the
+                        # program that sent it says.
+                        intent = dict(intent)
+                        intent["owner"] = client["name"]
                     elif intent.get("action") == "dice_roll":
                         intent = dict(intent)
                         intent["from"] = client["name"]
@@ -368,6 +373,19 @@ class WSBridge:
     # ------------------------------------------------------------------
     # Server event → WS broadcast
     # ------------------------------------------------------------------
+
+    _DM_ONLY_EVENTS = frozenset(
+        {
+            "door_toggled",
+            "light_source_added",
+            "light_source_removed",
+            "light_source_moved",
+            "light_source_switched",
+            "aoe_added",
+            "aoe_updated",
+            "aoe_removed",
+        }
+    )
 
     def _on_server_event(self, event: dict):
         """Sync callback registered with server.subscribe(). Runs on the asyncio thread."""
@@ -414,9 +432,14 @@ class WSBridge:
             roller = event.get("from")
             if roller and roller != "DM":
                 self._loop.create_task(self._send_to_player(message, roller))
-        elif action in ("explored_updated", "view_updated"):
+        elif action in self._DM_ONLY_EVENTS:
+            # What a door, a light or an AoE is and where: the players are
+            # sent what their own character sees of it instead (view_updated,
+            # doors_seen), never the thing itself.
+            self._loop.create_task(self._broadcast_dm_only(json.dumps(event)))
+        elif action in ("explored_updated", "view_updated", "doors_seen"):
             # Only the named player gets what their own character has
-            # explored and what it sees right now
+            # explored, what it sees right now, and the doors it has seen
             target = event.get("target")
             if target:
                 self._loop.create_task(self._send_to_player(json.dumps(event), target))

@@ -166,7 +166,11 @@ def test_dm_sees_the_glow_of_a_light_everywhere():
 
 def test_player_sees_the_glow_only_on_tiles_in_sight():
     mm = lit_map(player=True)
-    mm._current_los = {(0, 0), (1, 0), (2, 0)}
+    # A player's map is sent each light with the tiles in sight its glow
+    # falls on (here columns 0..2 of the 0..5 the light reaches), and draws
+    # exactly those.
+    light = mm.server.light_sources[0]
+    mm._scene_lights = [(light, frozenset({(0, 0), (1, 0), (2, 0)}))]
     mm._explored_tiles = {(col, 0) for col in range(8)}  # all remembered
     surface = pygame.Surface((80 + TOOLBAR_WIDTH, 10))
     mm.draw_lights(surface)

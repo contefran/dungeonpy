@@ -293,7 +293,10 @@ def test_player_with_true_sight_sees_into_the_zone():
     mm = player_map((0, 0), conditions=[TRUE_SIGHT])
     assert (5, 0) in mm._current_los
     assert mm._dark_shown == set()
-    assert mm._darkness_hidden == frozenset()  # sees through all of it
+    # sees through all of it: the zone is tinted where it is in sight, and
+    # none of it is painted solid
+    tinted = [tiles for aoe, tiles in mm._scene_aoes if aoe["color"] == DARKNESS]
+    assert tinted == [frozenset(ZONE)]
 
 
 def test_player_is_not_affected_by_hidden_darkness_or_a_black_aoe():

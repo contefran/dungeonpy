@@ -29,10 +29,16 @@ from Core.combatant import (
     normalize_true_sight_radius,
     normalize_temp_hp,
 )
-from Core.aoe import sight_zones, zone_signature
-from Core.protocol import EMPTY_VIEW, encode_view
+from Core.aoe import (
+    aoe_tiles,
+    is_active_darkness,
+    is_active_magical_light,
+    sight_zones,
+    zone_signature,
+)
+from Core.protocol import EMPTY_PLAYER_VIEW, EMPTY_VIEW, encode_view
 from Core.protocol import validate_intent, make_event, make_snapshot, make_error
-from Core.los import compute_vision
+from Core.los import compute_los, compute_vision, hidden_darkness, looked_through
 from Core.dice import normalize_counts, roll_dice
 
 
@@ -304,12 +310,25 @@ class GameServer:
         # Kept here and saved, so a player gets it back on connecting from
         # anywhere.  A conversation is only ever sent to its own player.
         self.chat_log: dict[str, list[dict]] = {}
+        # What each player knows of the doors and traps: the state each had
+        # when their character last saw it, {name: {(row, col): "open" |
+        # "closed"}} (for a trap, open = revealed).  A door never seen has no
+        # entry.  Kept here, saved, and sent only to its own player: it is
+        # what that player's map draws doors from.  See learn_doors().
+        self.known_doors: dict[str, dict] = {}
+        self._door_tiles_cache: tuple | None = None  # (grid, [((col, row), tile)])
         # What each character sees right now, as last worked out:
-        # {name: (signature, map grid, view)} — see view_of().  The grid is
-        # held so that its id, part of the signature, cannot be reused.
+        # {name: (signature, map grid, view, open doors looked through)} —
+        # see view_of().  The grid is held so that its id, part of the
+        # signature, cannot be reused.
         self._view_cache: dict[str, tuple] = {}
-        # The view last sent to each player (see _view_events()).
+        # The player view last sent to each player (see _view_events()).
         self._views_sent: dict[str, dict] = {}
+        # What players' maps draw from, worked out once and kept while the
+        # world they depend on (the map, the doors, the zones in effect) is
+        # the same — see _world() and player_view_of():
+        self._world_cache: tuple | None = None  # (key, grid, zones, reach, aoe tiles)
+        self._player_view_cache: dict[str, tuple] = {}  # name → (signature, refs, view)
         # On a player's mirror only: the view the DM's server sent for this
         # player (None on the DM's own server, and until the first one comes).
         self.player_view: dict | None = None
@@ -416,9 +435,9 @@ class GameServer:
         Return a raw snapshot dict (no seq stamp — stamping is done in submit()).
 
         If *player_name* is given, the snapshot also carries that player's own
-        part (see ``_personal_state()``): explored tiles, current view, chat.
-        Secret doors are sent as tile-5 to all clients; fog-of-war is enforced
-        client-side via _player_secret_door_states.
+        part (see ``_personal_state()``): explored tiles, current view, the
+        doors as last seen, chat.  The whole map and the true door states are
+        still in every snapshot for now (see "Views" in CLAUDE.md).
         """
         state = {
             "combatants": [c.to_dict() for c in self.combatants],
@@ -455,15 +474,28 @@ class GameServer:
         character has explored, what it sees right now, and the player's
         conversation with the DM.  A snapshot made for nobody in particular
         carries none of it."""
-        c = self._get(player_name)
-        view = self.view_of(c) if c is not None and c.pos else EMPTY_VIEW
         return {
             "explored_tiles": [
                 list(t) for t in self.explored_tiles.get(player_name, set())
             ],
-            "view": encode_view(view),
+            "view": encode_view(self.player_view_of(self._get(player_name))),
+            "known_doors": _states_to_json(self.known_doors.get(player_name, {})),
             "chat_log": list(self.chat_log.get(player_name, [])),
+            # Of the lights, the AoEs and the doors a player is sent what
+            # the view and known_doors hold, and the AoEs that are their own
+            # (to move, turn, hide or remove them): not the lists themselves,
+            # which tell of rooms the character has not seen.
+            "aoe_areas": self._own_aoes(player_name),
+            "light_sources": [],
+            "door_states": {},
+            "iron_door_states": {},
+            "secret_door_states": {},
+            "trap_states": {},
         }
+
+    def _own_aoes(self, player_name: str) -> list:
+        """The AoEs *player_name* placed, in full."""
+        return [dict(a) for a in self.aoe_areas if a.get("owner") == player_name]
 
     def personal_snapshot(self, snapshot: dict, player_name: str) -> dict:
         """*snapshot* (one made for nobody in particular, as the server
@@ -572,6 +604,16 @@ class GameServer:
             for name, tiles in data.get("explored_tiles", {}).items()
         }
         self.chat_log = _chat_log_from_json(data.get("chat_log"))
+        known = data.get("known_doors")
+        self.known_doors = (
+            {
+                name: _states_from_json(doors)
+                for name, doors in known.items()
+                if isinstance(name, str)
+            }
+            if isinstance(known, dict)
+            else {}
+        )
         if self.map_path and os.path.isfile(self.map_path):
             self.map_grid = _load_map_grid(self.map_path)
         else:
@@ -645,6 +687,11 @@ class GameServer:
                 for name, tiles in self.explored_tiles.items()
             },
             "chat_log": self.chat_log,
+            "known_doors": {
+                name: _states_to_json(doors)
+                for name, doors in self.known_doors.items()
+                if doors
+            },
         }
         with open(filepath, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -774,15 +821,295 @@ class GameServer:
             "dark_seen": frozenset(dark_seen),
             "levels": levels,
         }
-        self._view_cache[c.name] = (signature, grid, view)
+        # Open doors standing in the dark between the character and something
+        # it sees: not in sight themselves, but known to be open.
+        open_doors = [
+            tile
+            for tile, kind in self._door_tiles(grid)
+            if kind != 6 and tile not in visible and self._true_door_state(kind, tile) == "open"
+        ]
+        through = frozenset()
+        if open_doors:
+            through = frozenset(
+                looked_through(
+                    grid,
+                    origin,
+                    visible,
+                    open_doors,
+                    self.door_states,
+                    self.iron_door_states,
+                    self.secret_door_states,
+                    blocked=hidden_darkness(
+                        zones["darkness"], origin, c.true_sight_range()
+                    ),
+                )
+            )
+        self._view_cache[c.name] = (signature, grid, view, through)
+        return view
+
+    # Tile types that have a state a player learns by seeing them: wooden,
+    # iron and secret doors, and traps (open = revealed).
+    _DOOR_TILE_TYPES = (3, 4, 5, 6)
+
+    def _door_tiles(self, grid) -> list:
+        """``[((col, row), tile type)]`` for every door and trap of *grid*."""
+        cached = self._door_tiles_cache
+        if cached is None or cached[0] is not grid:
+            tiles = [
+                ((col, row), tile)
+                for row, line in enumerate(grid)
+                for col, tile in enumerate(line)
+                if tile in self._DOOR_TILE_TYPES
+            ]
+            cached = self._door_tiles_cache = (grid, tiles)
+        return cached[1]
+
+    def _true_door_state(self, kind: int, tile) -> str:
+        """The state the door or trap of type *kind* on *tile* (col, row) is
+        really in; one the server holds no state for is closed."""
+        states = {
+            3: self.door_states,
+            4: self.iron_door_states,
+            5: self.secret_door_states,
+            6: self.trap_states,
+        }[kind]
+        return states.get((tile[1], tile[0]), "closed")
+
+    def learn_doors(self, c, map_grid=None, view=None) -> dict:
+        """Bring what *c*'s player knows of the doors up to date with what
+        the character sees right now, and return what changed:
+        ``{(row, col): state}``.
+
+        A door or trap in sight is known as it is.  An open door the
+        character looks through (see view_of) is known to be open.  Nothing
+        else changes: a door out of sight stays as it was last seen.
+
+        A secret door looks like a wall, and a trap like the floor, until
+        seen open (revealed): before that, seeing the tile teaches nothing,
+        and nothing is recorded — an entry would give away that it is there.
+        """
+        grid = map_grid if map_grid is not None else self.map_grid
+        if c is None or not c.pos or not grid:
+            return {}
+        if view is None:  # (the caller may already hold it)
+            view = self.view_of(c, map_grid=map_grid)
+        cached = self._view_cache.get(c.name)
+        through = cached[3] if cached is not None and cached[2] is view else frozenset()
+        visible = view["visible"]
+        known = self.known_doors.setdefault(c.name, {})
+        changes = {}
+        for tile, kind in self._door_tiles(grid):
+            if tile in visible:
+                state = self._true_door_state(kind, tile)
+            elif tile in through:
+                state = "open"
+            else:
+                continue
+            key = (tile[1], tile[0])
+            if kind in (5, 6) and state == "closed" and key not in known:
+                continue  # a wall, a floor tile: nothing to know yet
+            if known.get(key) != state:
+                known[key] = state
+                changes[key] = state
+        return changes
+
+    def _world(self, grid) -> tuple:
+        """``(zones, reach, aoe tiles)`` for the map as it stands: the
+        Darkness and Magical Light in effect (see aoe.sight_zones), and two
+        dicts filled on demand by _light_reach() and _aoe_tiles_of().  They
+        are kept until a door, a zone or the map changes."""
+        key = (
+            id(grid),
+            tuple(sorted(self.door_states.items())),
+            tuple(sorted(self.iron_door_states.items())),
+            tuple(sorted(self.secret_door_states.items())),
+            zone_signature(self.aoe_areas),
+        )
+        cached = self._world_cache
+        if cached is None or cached[0] != key or cached[1] is not grid:
+            cached = self._world_cache = (key, grid, self._sight_zones(grid), {}, {})
+        return cached[2], cached[3], cached[4]
+
+    def _light_reach(self, light: dict, grid) -> frozenset:
+        """The tiles the glow of *light* falls on: what it has a straight
+        line to within its radius, walls and void left out.  Darkness
+        swallows it: a light inside a zone has no glow, and no glow enters
+        one."""
+        zones, reach, _aoes = self._world(grid)
+        pos = tuple(light["pos"])
+        key = (pos, light.get("radius", 4))
+        tiles = reach.get(key)
+        if tiles is None:
+            darkness = zones["darkness"]
+            if pos in darkness:
+                tiles = frozenset()
+            else:
+                lit = compute_los(
+                    grid,
+                    pos,
+                    key[1],
+                    self.door_states,
+                    self.iron_door_states,
+                    self.secret_door_states,
+                    blocked=darkness,
+                )
+                tiles = frozenset(
+                    t for t in lit if t not in darkness and grid[t[1]][t[0]] not in (0, 2)
+                )
+            reach[key] = tiles
+        return tiles
+
+    def _aoe_tiles_of(self, aoe: dict, grid) -> frozenset:
+        """The tiles *aoe* covers (see aoe.aoe_tiles)."""
+        _zones, _reach, aoes = self._world(grid)
+        key = (
+            aoe["shape"],
+            tuple(aoe["anchor"]),
+            aoe["size"],
+            aoe.get("angle", 0),
+            aoe.get("aperture", 53),
+        )
+        tiles = aoes.get(key)
+        if tiles is None:
+            tiles = aoes[key] = frozenset(
+                aoe_tiles(
+                    aoe,
+                    len(grid),
+                    len(grid[0]),
+                    grid,
+                    self.door_states,
+                    self.iron_door_states,
+                    self.secret_door_states,
+                )
+            )
+        return tiles
+
+    def player_view_of(self, c, map_grid=None, explored=None) -> dict:
+        """Everything the map of *c*'s player draws that depends on the whole
+        map (see "What a player's map is sent to draw from" in protocol.py):
+        the tiles in sight and their light, the glow of each light on them,
+        the tiles of each AoE to tint, the Darkness to paint.
+
+        Built from view_of(c).  Lights and AoEs are cut to what is in sight
+        (the player's own AoEs to what the character has explored): a light
+        or an AoE with nothing there is left out altogether, and so is an
+        AoE hidden from the players that is not their own.
+
+        Do not modify the result: it is kept, and returned again as the same
+        object while nothing it depends on has changed.  *map_grid* and
+        *explored* are for a map that holds its own grid and fog (a map
+        window with no server behind it).
+        """
+        grid = map_grid if map_grid is not None else self.map_grid
+        sight = self.view_of(c, map_grid=map_grid)
+        if sight is EMPTY_VIEW:
+            return EMPTY_PLAYER_VIEW
+        known = explored if explored is not None else self.explored_tiles.get(c.name)
+        if known is None:
+            known = frozenset()
+        zones, _reach, _aoes = self._world(grid)
+        lights = self.all_lights()
+        signature = (
+            len(known),
+            tuple(
+                (tuple(ls["pos"]), ls.get("radius", 4), ls.get("color"), ls.get("alpha"))
+                for ls in lights
+                if ls.get("pos")
+            ),
+            tuple(
+                (
+                    a["id"], a["shape"], tuple(a["anchor"]), a["size"], a.get("angle", 0),
+                    a.get("aperture", 53), a.get("color"), a.get("owner"),
+                    bool(a.get("hidden")),
+                )
+                for a in self.aoe_areas
+            ),
+        )
+        cached = self._player_view_cache.get(c.name)
+        if (
+            cached is not None
+            and cached[0] == signature
+            and cached[1][0] is sight
+            and cached[1][1] is zones
+            and cached[1][2] is known
+        ):
+            return cached[2]
+
+        visible = sight["visible"]
+        half = c.size // 2
+        origin = (c.pos[0] + half, c.pos[1] + half)
+        hidden = hidden_darkness(zones["darkness"], origin, c.true_sight_range())
+        # A zone the character is looking at is painted whole, except what
+        # True Sight sees through.
+        dark_shown = set()
+        for zone in zones["darkness_zones"]:
+            if zone & sight["dark_seen"]:
+                dark_shown |= zone & hidden
+
+        glows = []
+        for ls in lights:
+            if not ls.get("pos"):
+                continue
+            tiles = self._light_reach(ls, grid) & visible
+            if tiles:
+                glows.append(
+                    (
+                        {
+                            "pos": list(ls["pos"]),
+                            "radius": ls.get("radius", 4),
+                            "color": ls.get("color", "warm"),
+                            "alpha": ls.get("alpha", 60),
+                        },
+                        tiles,
+                    )
+                )
+
+        tints = []
+        for aoe in self.aoe_areas:
+            mine = aoe.get("owner") == c.name
+            if aoe.get("hidden", False) and not mine:
+                continue  # not shown to the players yet
+            tiles = self._aoe_tiles_of(aoe, grid)
+            if is_active_darkness(aoe):
+                # the overlay only where the character sees through the zone;
+                # the rest of it is dark_shown
+                tiles = (tiles - zones["cancelled"] - hidden) & visible
+            elif is_active_magical_light(aoe):
+                tiles = (tiles - zones["cancelled"]) & visible
+            elif mine:
+                tiles = tiles & (known | visible)
+            else:
+                tiles = tiles & visible
+            if tiles:
+                tints.append(
+                    (
+                        {
+                            "id": aoe["id"],
+                            "color": aoe.get("color", "red"),
+                            "hidden": bool(aoe.get("hidden", False)),
+                        },
+                        frozenset(tiles),
+                    )
+                )
+
+        view = {
+            "visible": visible,
+            "levels": sight["levels"],
+            "dark_shown": frozenset(dark_shown),
+            "blind": origin in hidden,
+            "lights": glows,
+            "aoes": tints,
+        }
+        self._player_view_cache[c.name] = (signature, (sight, zones, known), view)
         return view
 
     def _view_events(self) -> list[dict]:
         """A ``view_updated`` event for every followed character whose view
         is not the one its player was last sent (and an empty view for one
-        that is no longer on the map).  Called after every intent: a view
-        can change for many reasons, and comparing it is cheaper and safer
-        than listing them."""
+        that is no longer on the map), and a ``doors_seen`` event for every
+        player who has just learned the state of a door or a trap.  Called
+        after every intent: a view can change for many reasons, and comparing
+        it is cheaper and safer than listing them."""
         events = []
         zones = inputs = None
         followed = set()
@@ -793,26 +1120,45 @@ class GameServer:
             if inputs is None:
                 inputs, zones = self._view_inputs(), self._sight_zones()
             view = self.view_of(c, zones, inputs)
+            # Doors first: a trap revealed in sight changes what the player
+            # knows without changing the view.
+            learned = self.learn_doors(c, view=view)
+            if learned:
+                events.append(
+                    {
+                        "type": "event",
+                        "action": "doors_seen",
+                        "target": c.name,
+                        "doors": _states_to_json(learned),
+                    }
+                )
+            player_view = self.player_view_of(c)
+            own = self._own_aoes(c.name)
             sent = self._views_sent.get(c.name)
-            if sent is view:
+            if sent is not None and sent[0] is player_view and sent[1] == own:
                 continue
-            self._views_sent[c.name] = view
-            if sent is not None and sent == view:
+            self._views_sent[c.name] = (player_view, own)
+            if sent is not None and sent[0] == player_view and sent[1] == own:
                 continue  # worked out again, and the same as before
-            events.append(self._view_event(c.name, view))
+            events.append(self._view_event(c.name, player_view, own))
         for name in [n for n in self._views_sent if n not in followed]:
             del self._views_sent[name]
             self._view_cache.pop(name, None)
-            events.append(self._view_event(name, EMPTY_VIEW))
+            self._player_view_cache.pop(name, None)
+            events.append(
+                self._view_event(name, EMPTY_PLAYER_VIEW, self._own_aoes(name))
+            )
         return events
 
     @staticmethod
-    def _view_event(name: str, view: dict) -> dict:
+    def _view_event(name: str, view: dict, own_aoes: list) -> dict:
         return {
             "type": "event",
             "action": "view_updated",
             "target": name,
             "view": encode_view(view),
+            # the player's own AoEs, in full: theirs to move, turn, hide, remove
+            "own_aoes": own_aoes,
         }
 
     def _update_explored(self, name: str, pos, zones=None) -> list[dict]:
@@ -976,6 +1322,10 @@ class GameServer:
             gone = tiles - self.explored_tiles.get(name, set())
             if gone:
                 forget[name] = [list(t) for t in sorted(gone)]
+                # ...and with the tiles, what was seen of the doors on them
+                known = self.known_doors.get(name, {})
+                for col, row in gone:
+                    known.pop((row, col), None)
         self._redo_stack.append({**step, "state": current})
         if self._undo_stack:
             self._undo_stack[-1]["time"] = float("-inf")  # closed: never merged into
@@ -1467,6 +1817,7 @@ class GameServer:
             self.iron_door_states = {}
             self.secret_door_states = {}
             self.trap_states = {}
+            self.known_doors = {}  # a new map: nothing is known of its doors
             self.tile_highlights = []
             self.map_objects = []
             self.light_sources = []

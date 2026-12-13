@@ -14,7 +14,7 @@ from Core.combatant import TRUE_SIGHT, Combatant
 from Core.los import compute_vision
 from Core.map_manager import MapManager
 from Core.player_client import PlayerClient
-from Core.protocol import EMPTY_VIEW, decode_view, encode_view
+from Core.protocol import EMPTY_PLAYER_VIEW, EMPTY_VIEW, decode_view, encode_view
 from Core.server import GameServer, _load_map_grid
 from Core.ws_bridge import WSBridge
 
@@ -42,22 +42,30 @@ def views(events, name=None):
 
 
 def test_a_view_survives_the_wire():
+    light = {"pos": [4, 4], "radius": 3, "color": "warm", "alpha": 60}
+    aoe = {"id": 7, "color": "red", "hidden": False}
     view = {
         "visible": frozenset({(3, 4), (5, 4), (4, 4)}),
-        "dark_seen": frozenset({(9, 9)}),
         "levels": {(3, 4): 1.0, (4, 4): 0.25, (5, 4): 1.7},
+        "dark_shown": frozenset({(9, 9)}),
+        "blind": True,
+        "lights": [(light, frozenset({(3, 4), (4, 4)}))],
+        "aoes": [(aoe, frozenset({(5, 4)}))],
     }
     sent = json.loads(json.dumps(encode_view(view)))  # really through JSON
     back = decode_view(sent)
-    assert back["visible"] == view["visible"] and back["dark_seen"] == view["dark_seen"]
+    assert back["visible"] == view["visible"]
     assert back["levels"] == {(3, 4): 1.0, (4, 4): 0.25, (5, 4): 1.0}  # full light = 1
     assert sent["dim"] == [4, 4, 0.25]  # only the tiles in shadow are listed
+    assert back["dark_shown"] == view["dark_shown"] and back["blind"] is True
+    assert back["lights"] == view["lights"] and back["aoes"] == view["aoes"]
 
 
 def test_an_empty_view_and_junk_decode_to_nothing_seen():
-    assert decode_view(encode_view(EMPTY_VIEW)) == EMPTY_VIEW
-    for junk in (None, 7, "view", {}, {"visible": 3}, {"visible": [1, 2], "dim": 5}):
-        assert decode_view(junk)["visible"] in (frozenset(), frozenset({(1, 2)}))
+    assert decode_view(encode_view(EMPTY_PLAYER_VIEW)) == EMPTY_PLAYER_VIEW
+    for junk in (None, 7, "view", {}, {"visible": 3}, {"visible": [1, 2], "dim": 5},
+                 {"visible": [], "lights": [{"pos": [1, 1]}]}):
+        assert decode_view(junk) == EMPTY_PLAYER_VIEW
 
 
 # --------------------------------------------------------- the server's view
@@ -160,7 +168,7 @@ def test_true_sight_running_out_takes_the_view_away(server):
 
 def test_a_character_taken_off_the_map_is_sent_an_empty_view(server):
     gone = views(do(server, "delete_combatant", name="Alice"))
-    assert ("Alice", EMPTY_VIEW) in [(n, v) for n, v in gone]
+    assert ("Alice", EMPTY_PLAYER_VIEW) in [(n, v) for n, v in gone]
     assert views(do(server, "select", name="Bob")) == []  # and only once
 
 
@@ -185,7 +193,7 @@ def test_a_players_snapshot_carries_their_view_and_a_general_one_none(server):
     assert cols(decode_view(mine["view"])["visible"]) == [0, 1, 2, 8, 9, 10, 11, 12]
     assert "view" not in server.get_snapshot()["state"]
     nobody = server.get_snapshot(player_name="Carol")["state"]
-    assert decode_view(nobody["view"]) == EMPTY_VIEW
+    assert decode_view(nobody["view"]) == EMPTY_PLAYER_VIEW
 
 
 def test_a_general_snapshot_is_made_personal_for_each_player(server):
@@ -201,8 +209,10 @@ def test_a_general_snapshot_is_made_personal_for_each_player(server):
     assert set(alice["forget_tiles"]) == {"Alice"} and set(bob["forget_tiles"]) == {"Bob"}
     carol = server.personal_snapshot(general, "Carol")["state"]
     assert carol["forget_tiles"] == {}  # nothing of anybody else's
-    assert decode_view(alice["view"]) == server.view_of(get(server, "Alice"))
-    assert decode_view(bob["view"]) == server.view_of(get(server, "Bob"))
+    for name, state in (("Alice", alice), ("Bob", bob)):
+        truth = server.player_view_of(get(server, name))
+        got = decode_view(state["view"])
+        assert got["visible"] == truth["visible"] and got["lights"] == truth["lights"]
     assert sorted(map(tuple, alice["explored_tiles"])) == sorted(
         server.explored_tiles["Alice"]
     )
@@ -279,12 +289,12 @@ def test_player_mirror_keeps_the_view_it_is_sent():
     mirror = GameServer(snapshot_interval=0)
     client = PlayerClient(server=mirror, host="localhost", port=0, name="Alice")
     assert mirror.player_view is None
-    view = {"visible": frozenset({(1, 0)}), "dark_seen": frozenset(), "levels": {(1, 0): 1.0}}
+    view = {**EMPTY_PLAYER_VIEW, "visible": frozenset({(1, 0)}), "levels": {(1, 0): 1.0}}
     client._apply_snapshot({"view": encode_view(view)})
     assert mirror.player_view == view
     client._apply_snapshot({})  # a general snapshot: the view stays
     assert mirror.player_view == view
-    other = {"visible": frozenset({(2, 0)}), "dark_seen": frozenset(), "levels": {(2, 0): 0.3}}
+    other = {**EMPTY_PLAYER_VIEW, "visible": frozenset({(2, 0)}), "levels": {(2, 0): 0.3}}
     client._apply_incremental(
         {"action": "view_updated", "target": "Bob", "view": encode_view(other)}
     )
@@ -302,8 +312,8 @@ def test_the_players_map_draws_what_the_server_sent_not_what_it_could_work_out()
     mm = MapManager(mirror, "", map_data=[[1] * WIDTH])
     mm._player_name = "Alice"
     mirror.player_view = {
+        **EMPTY_PLAYER_VIEW,
         "visible": frozenset({(0, 0), (1, 0), (2, 0)}),
-        "dark_seen": frozenset(),
         "levels": {(0, 0): 1.0, (1, 0): 1.0, (2, 0): 0.2},
     }
     mm._update_los()
@@ -311,7 +321,7 @@ def test_the_players_map_draws_what_the_server_sent_not_what_it_could_work_out()
     assert mm._light_levels[(2, 0)] == 0.2
     assert cols(mm._explored_tiles) == [0, 1, 2]
     # a new view from the server replaces it
-    mirror.player_view = {"visible": frozenset({(5, 0)}), "dark_seen": frozenset(),
+    mirror.player_view = {**EMPTY_PLAYER_VIEW, "visible": frozenset({(5, 0)}),
                           "levels": {(5, 0): 1.0}}
     mm._update_los()
     assert cols(mm._current_los) == [5] and cols(mm._explored_tiles) == [0, 1, 2, 5]

@@ -848,13 +848,24 @@ _AOE = {
 
 
 def _player_with_aoe_permission(bridge, ws_server, intents, name="Thorin"):
-    """Connect *name* with the AoE lock on, send *intents*, return the replies
-    to each (the first message that answers it: an event or an error)."""
+    """Connect *name* (with a token on the map and the AoE lock on), send
+    *intents*, return the reply to each: an error, or the player's refreshed
+    view, which lists their own AoEs (``own_aoes``).  A player is not sent
+    AoE events: those tell of every AoE on the map."""
+    from Core.combatant import Combatant
+
+    if not any(c.name == name for c in ws_server.combatants):
+        ws_server.combatants.append(Combatant(name, 10, pos=[0, 0]))
 
     async def _test():
         async with websockets.connect(ws_url(bridge)) as ws:
             await player_hello(ws, name)
             ws_server.player_aoe_locks[name] = True
+            try:  # what follows the connection (the first view) is not a reply
+                while True:
+                    await asyncio.wait_for(ws.recv(), timeout=0.2)
+            except asyncio.TimeoutError:
+                pass
             replies = []
             for intent in intents:
                 await ws.send(json.dumps(intent))
@@ -877,7 +888,8 @@ def test_player_can_place_a_black_aoe(bridge, ws_server):
     (reply,) = _player_with_aoe_permission(
         bridge, ws_server, [{**_AOE, "color": "black", "owner": "Thorin"}]
     )
-    assert reply["action"] == "aoe_added"
+    assert reply["action"] == "view_updated"
+    assert [a["color"] for a in reply["own_aoes"]] == ["black"]
     assert ws_server.aoe_areas[0]["color"] == "black"
 
 
@@ -892,7 +904,9 @@ def test_player_can_update_only_their_own_aoe(bridge, ws_server):
             {"action": "aoe_update", "id": dm_aoe, "fields": {"hidden": True}},
         ],
     )
-    assert own["action"] == "aoe_added"
+    assert own["action"] == "view_updated"
+    (own_aoe,) = own["own_aoes"]  # theirs, in full — and not the DM's Darkness
+    assert own_aoe["color"] == "red"
     assert denied["type"] == "error" and "their own" in denied["reason"]
     assert ws_server.aoe_areas[0]["hidden"] is False
 
@@ -902,13 +916,13 @@ def test_player_can_update_only_their_own_aoe(bridge, ws_server):
         [
             {
                 "action": "aoe_update",
-                "id": own["aoe"]["id"],
+                "id": own_aoe["id"],
                 "fields": {"anchor": [4.0, 4.0]},
             }
         ],
     )
-    assert moved["action"] == "aoe_updated"
-    assert moved["aoe"]["anchor"] == [4.0, 4.0]
+    assert moved["action"] == "view_updated"
+    assert moved["own_aoes"][0]["anchor"] == [4.0, 4.0]
 
 
 def test_player_cannot_place_magical_light(bridge, ws_server):

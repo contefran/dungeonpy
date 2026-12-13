@@ -177,6 +177,10 @@ class PlayerClient:
             self.server.chat_log = {self.name: list(state["chat_log"])}
         if "view" in state:  # the same: what this player's character sees
             self.server.player_view = decode_view(state["view"])
+        if "known_doors" in state:  # and the doors as it last saw them
+            self.server.known_doors = {
+                self.name: self._parse_key_dict(state["known_doors"])
+            }
         self.server.active_index = state.get("active_index", 0)
         self.server.turn = state.get("turn", 1)
         self.server.door_states = self._parse_key_dict(state.get("door_states", {}))
@@ -355,11 +359,21 @@ class PlayerClient:
             new_tiles = {tuple(t) for t in event.get("new_tiles", [])}
             self.server.explored_tiles.setdefault(self.name, set()).update(new_tiles)
 
+        elif action == "doors_seen":
+            # The character has seen these doors (or traps) as they are now.
+            # A new dict each time: the map notices by that.
+            if event.get("target") == self.name:
+                known = dict(self.server.known_doors.get(self.name, {}))
+                known.update(self._parse_key_dict(event.get("doors", {})))
+                self.server.known_doors = {self.name: known}
+
         elif action == "view_updated":
             # What this player's character sees right now, as the DM's
             # server worked it out; the map draws from it.
             if event.get("target") == self.name:
                 self.server.player_view = decode_view(event.get("view"))
+                if "own_aoes" in event:  # the player's own AoEs, in full
+                    self.server.aoe_areas = list(event["own_aoes"])
 
         elif action == "visibility_radius_changed":
             self.server.visibility_radius = event.get("radius", DEFAULT_SIGHT_RADIUS)
